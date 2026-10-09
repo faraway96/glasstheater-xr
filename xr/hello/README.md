@@ -41,16 +41,20 @@ P1b/P5 用它验证 broker 兼容性,而不是当 P1 demo 本体。
 - `app/src/hello_gt.c` —— 最小 OpenXR 客户端骨架(NativeActivity,零 Java,
   android:hasCode="false")
 - `app/src/main/AndroidManifest.xml`
-- `build_hello_apk.sh` —— 免 gradle 打包:NDK clang(aarch64)→ aapt → zipalign → apksigner
-  (本机无 NDK,在 CI 或任一桌面机跑;与 workflow 的 helloxr job 互为备份)
+- `build_hello_apk.sh` —— 免 gradle 打包脚本(桌面机手动构建用;同流程已固化进 CI)
+- `../tools/glasstheater-debug.keystore` —— debug 签名钥(提交入库,跨 run 签名稳定)
 
 ## 构建与运行(P1b)
 
+**首选:CI 构建**(EXP-08 续作起为正式客户端):CI workflow 的 `hello-gt` job 自动
+完成 cmake 交叉编 Khronos loader(release-1.1.46)→ NDK clang 编 hello_gt.c →
+aapt 打包 → zipalign -P 16 → apksigner(debug 签名),artifact 名 **`hello-gt-debug`**。
+
 ```bash
-# 桌面/CI(需 Android SDK + NDK r27):
-ANDROID_HOME=/path/to/sdk bash build_hello_apk.sh
+# 桌面手动等价流程(需 Android SDK + NDK r27):
+ANDROID_HOME=/path/to/sdk ANDROID_NDK_HOME=/path/to/ndk bash build_hello_apk.sh
 adb install -r hello-gt-debug.apk          # P1b 执行
-adb shell am start -n org.glasstheater.hello/.?  # NativeActivity:包名直启 alias,见 manifest
+adb shell am start -n org.glasstheater.hello/android.app.NativeActivity
 ```
 
 前置:GlassTheater Runtime(outOfProcess debug 包)已安装;系统设置里给 runtime 开

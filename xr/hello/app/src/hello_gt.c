@@ -319,13 +319,24 @@ init_xr(Engine *e)
 
 	/* 视图配置与 swapchain */
 	uint32_t view_count = 2;
+	for (uint32_t i = 0; i < 2; i++)
+		e->views[i].type = XR_TYPE_VIEW_CONFIGURATION_VIEW; /* 枚举前必须置 type */
 	XR_CHECK(xrEnumerateViewConfigurationViews(e->instance, e->system_id,
 	                                           XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
 	                                           2, &view_count, e->views),
 	         "EnumerateViewConfigurationViews");
 
-	uint32_t format = 0;
-	xrEnumerateSwapchainFormats(e->session, 1, &format, (int64_t *)&format); /* 取第一个即可, P1b */
+	/* swapchain 像素格式:两步枚举(0 容量拿数量 → 拿列表),取第一个
+	 * (Monado comp 首选格式;P1b:如需 sRGB 可在列表中优选 GL_SRGB8_ALPHA8) */
+	uint32_t fmt_count = 0;
+	XR_CHECK(xrEnumerateSwapchainFormats(e->session, 0, &fmt_count, NULL),
+	         "EnumerateSwapchainFormats(count)");
+	int64_t *formats = calloc(fmt_count, sizeof(int64_t));
+	uint32_t fmt_got = fmt_count;
+	XR_CHECK(xrEnumerateSwapchainFormats(e->session, fmt_count, &fmt_got, formats),
+	         "EnumerateSwapchainFormats(list)");
+	uint32_t format = (uint32_t)formats[0];
+	free(formats);
 	for (uint32_t eye = 0; eye < 2; eye++) {
 		Swapchain *sw = &e->eye_swapchains[eye];
 		XrSwapchainCreateInfo sci2 = {0};

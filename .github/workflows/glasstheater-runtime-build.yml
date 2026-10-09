@@ -26,6 +26,9 @@
 #     XRT_FEATURE_SERVICE=ON,含 broker)
 #   * glasstheater-runtime-inprocess-debug     —— 进程内调试 flavor(手机传感器直读,排障用)
 #   * glasstheater-runtime-outofprocess-release(未签名,留正式签名流程)
+#   * hello-gt-debug —— P1 正式客户端(EXP-08 续作裁决:自写骨架 hello_gt.c 升正式,
+#     hello_xr 降回实验替身;签名 keystore=提交在 xr/tools/glasstheater-debug.keystore 的
+#     debug 密钥,跨 run 签名稳定,adb install -r 可覆盖)
 
 name: glasstheater-runtime-build
 
@@ -38,7 +41,7 @@ on:
         default: false
   push:
     paths:
-      - "xr/patch/**"
+      - "xr/**"
       - ".github/workflows/glasstheater-runtime-build.yml"
 
 env:
@@ -143,13 +146,101 @@ jobs:
           name: glasstheater-runtime-outofprocess-release-unsigned
           path: monado/src/xrt/targets/openxr_android/build/outputs/apk/outOfProcess/release/*.apk
 
+  hello-gt:
+    # P1 正式客户端(EXP-08 续作主任务):自写最小 OpenXR 客户端 hello_gt.c
+    #   (xr/hello/README.md 裁决:NativeActivity 零 Java,GLES texture swapchain 路径)。
+    #   链:cmake 交叉编 Khronos loader(release-1.1.46,-Source 树构建期生成头文件,
+    #   与 Khronos 官方 CI 同流程)→ NDK clang 编 hello_gt.c + native_app_glue →
+    #   aapt 打包 manifest → zipalign -P 16 → apksigner(提交的 debug keystore)。
+    #   与 runtime job 相互独立,可并行。
+    name: GlassTheater hello-gt APK(P1 正式客户端)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout(含 xr/hello 源码与 debug keystore)
+        uses: actions/checkout@v4
+
+      - name: JDK 17(keytool/apksigner 运行时)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: SDK 组件(NDK27 + platform35 + build-tools35)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;${NDK_VERSION}" "platforms;${ANDROID_PLATFORM}" "build-tools;${BUILD_TOOLS}"
+
+      - name: 拉取 OpenXR-SDK-Source(锁 release-1.1.46;loader 源 + 头文件生成源)
+        run: |
+          rm -rf oxr-src
+          git clone --depth 1 -b release-1.1.46 https://github.com/KhronosGroup/OpenXR-SDK-Source.git oxr-src
+          test -f oxr-src/src/loader/CMakeLists.txt
+
+      - name: cmake 交叉编 Khronos loader(arm64-v8a;头文件随构建生成)
+        run: |
+          NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          cmake -S oxr-src -B loader-build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_LOADER=ON -DBUILD_API_LAYERS=OFF -DBUILD_TESTS=OFF \
+            -DBUILD_CONFORMANCE_TESTS=OFF -DBUILD_WITH_WERROR=OFF \
+            -DBUILD_WITH_SYSTEM_JSONCPP=OFF -DDYNAMIC_LOADER=ON
+          cmake --build loader-build --target openxr_loader -j4
+          LOADER="$(find loader-build -name 'libopenxr_loader.so' | head -1)"
+          INC="$(dirname "$(find loader-build oxr-src/include -name 'openxr_platform.h' | head -1)")"
+          test -n "$LOADER" && test -d "$INC/openxr"
+          echo "GT_LOADER=$LOADER"  >> "$GITHUB_ENV"
+          echo "GT_INCLUDE=$INC"    >> "$GITHUB_ENV"
+          ls -la "$LOADER"
+
+      - name: 编译 hello_gt(NativeActivity glue + 主源 → libhello_gt.so)
+        run: |
+          NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          GLUE="$NDK/sources/android/native_app_glue/android_native_app_glue.c"
+          mkdir -p out/lib/arm64-v8a
+          "$CC" -target aarch64-linux-android26 -O2 -Wall -c "$GLUE" -o glue.o
+          "$CC" -target aarch64-linux-android26 -O2 -Wall \
+            -DXR_USE_PLATFORM_ANDROID -DXR_USE_GRAPHICS_API_OPENGL_ES \
+            -I"$GT_INCLUDE" -I"$NDK/sources/android/native_app_glue" \
+            -c xr/hello/app/src/hello_gt.c -o hello_gt.o
+          "$CC" -target aarch64-linux-android26 -shared \
+            -Wl,--no-undefined -Wl,-soname,libhello_gt.so \
+            hello_gt.o glue.o -lEGL -lGLESv3 -landroid -llog \
+            -L"$(dirname "$GT_LOADER")" -lopenxr_loader \
+            -o out/lib/arm64-v8a/libhello_gt.so
+          cp "$GT_LOADER" out/lib/arm64-v8a/
+
+      - name: aapt 打包 + zipalign + apksigner(debug 签名)
+        run: |
+          BT="$ANDROID_HOME/build-tools/${BUILD_TOOLS}"
+          "$BT/aapt" package -f -M xr/hello/app/src/main/AndroidManifest.xml \
+            -I "$ANDROID_HOME/platforms/${ANDROID_PLATFORM}/android.jar" -F base.apk
+          (cd out && zip -qr ../base.apk lib)
+          "$BT/zipalign" -P 16 -f 4 base.apk aligned.apk
+          "$BT/apksigner" sign \
+            --ks xr/tools/glasstheater-debug.keystore \
+            --ks-pass pass:glasstheater --ks-key-alias glasstheater --key-pass pass:glasstheater \
+            --out hello-gt-debug.apk aligned.apk
+          "$BT/apksigner" verify hello-gt-debug.apk
+          ls -la hello-gt-debug.apk
+
+      - name: 上传 hello-gt-debug(P1 正式客户端)
+        uses: actions/upload-artifact@v4
+        with:
+          name: hello-gt-debug
+          path: hello-gt-debug.apk
+
   helloxr:
-    # 实验性:构建 Khronos 官方 hello_xr(OpenXR-SDK-Source,锁 release-1.1.46,2025-03-04 发布)。
-    # 价值:一个"零改动第三方应用"替身——它自带 Khronos loader,经 broker 发现我们 runtime,
-    # 正是 docs/10 §2.4 发现链与 P5 应用实测的先导验证。
-    # 诚实标注:hello_xr 的 Android gradle 工程内建(src/tests/hello_xr/build.gradle 存在),
-    # 但根工程 task 名未经本组 CI 实跑确认;job 设 continue-on-error,首跑按输出修正即可,
-    # 不影响 runtime 主 job。
+    # 实验性(降优先级,EXP-08 续作次任务):Khronos 官方 hello_xr 作"第三方应用替身"。
+    # run#5 根因实证(release-1.1.46 树勘验):根目录无 settings.gradle,但
+    # src/tests/hello_xr/ 自含(settings.gradle + gradlew 8.5 + build.gradle,AGP 8.1.4,
+    # externalNativeBuild cmake 一把梭 openxr_loader + hello_xr 两个 target,
+    # NDK 锁 23.2.8568313)—— 正确入口是该目录内 ./gradlew,而非根目录的 gradle 命令。
+    # 无 loader AAR 前置问题;若本 job 再失败,记录原因后 P5 再战,不再迭代。
     name: (实验)Khronos hello_xr APK
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -162,27 +253,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Gradle(OpenXR-SDK-Source 无 gradlew wrapper,run#3 exit127 实证;runner 侧装 Gradle)
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.10.2"
+      - name: SDK 组件(hello_xr 锁 NDK 23.2.8568313 / platform 34 / buildTools 34)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;23.2.8568313" "platforms;android-34" "build-tools;34.0.0"
 
       - name: 拉取 OpenXR-SDK-Source(锁 release-1.1.46)
         run: |
           rm -rf openxr-sdk
           git clone --depth 1 -b release-1.1.46 https://github.com/KhronosGroup/OpenXR-SDK-Source.git openxr-sdk
 
-      - name: 构建 loader 与 hello_xr(Android gradle 工程)
-        working-directory: openxr-sdk
+      - name: 构建(自含 gradle 工程:src/tests/hello_xr 内 ./gradlew assembleDebug)
+        working-directory: openxr-sdk/src/tests/hello_xr
         run: |
-          # 仓库无 gradlew → 用 setup-gradle 的 gradle 命令;task 名不符再按输出修
-          gradle --no-daemon :src:tests:hello_xr:assembleDebug || gradle --no-daemon assembleDebug
+          ./gradlew --no-daemon --stacktrace assembleDebug
 
       - name: 上传 hello_xr APK
         uses: actions/upload-artifact@v4
         with:
           name: khronos-hello-xr-debug
-          path: |
-            openxr-sdk/**/outputs/apk/**/*.apk
-            openxr-sdk/**/build/outputs/apk/**/*.apk
+          path: openxr-sdk/src/tests/hello_xr/build/outputs/apk/**/*.apk
           if-no-files-found: warn
