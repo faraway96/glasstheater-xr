@@ -147,12 +147,16 @@ jobs:
           path: monado/src/xrt/targets/openxr_android/build/outputs/apk/outOfProcess/release/*.apk
 
   hello-gt:
-    # P1 正式客户端(EXP-08 续作主任务):自写最小 OpenXR 客户端 hello_gt.c
+    # P1a→P2 测试客户端(EXP-08 续作):自写最小 OpenXR 客户端 hello_gt.c
     #   (xr/hello/README.md 裁决:NativeActivity 零 Java,GLES texture swapchain 路径)。
     #   链:cmake 交叉编 Khronos loader(release-1.1.46,-Source 树构建期生成头文件,
     #   与 Khronos 官方 CI 同流程)→ NDK clang 编 hello_gt.c + native_app_glue →
     #   aapt 打包 manifest → zipalign -P 16 → apksigner(提交的 debug keystore)。
     #   与 runtime job 相互独立,可并行。
+    # run#7 修正:DYNAMIC_LOADER=OFF(静态 .a)。动态链在 run#7 的"产物发现断言"静默死
+    #   ([100%] Built target 后同秒 exit 1,无输出);静态 .a 路径确定、无 SOVERSION 符号链
+    #   变体(src/loader/CMakeLists.txt L172 if(ANDROID) 跳过版本符号链),直接链入
+    #   libhello_gt.so;发现逻辑改诊断式(先打印全部 .so/.a 产物再断言,失败可自证)。
     name: GlassTheater hello-gt APK(P1 正式客户端)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -187,16 +191,37 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_LOADER=ON -DBUILD_API_LAYERS=OFF -DBUILD_TESTS=OFF \
             -DBUILD_CONFORMANCE_TESTS=OFF -DBUILD_WITH_WERROR=OFF \
-            -DBUILD_WITH_SYSTEM_JSONCPP=OFF -DDYNAMIC_LOADER=ON
+            -DBUILD_WITH_SYSTEM_JSONCPP=OFF -DDYNAMIC_LOADER=OFF
           cmake --build loader-build --target openxr_loader -j4
-          LOADER="$(find loader-build -name 'libopenxr_loader.so' | head -1)"
-          INC="$(dirname "$(find loader-build oxr-src/include -name 'openxr_platform.h' | head -1)")"
-          test -n "$LOADER" && test -d "$INC/openxr"
+
+          # ---- 诊断式发现(run#7 教训:断言先于输出=静默死;先打印后断言) ----
+          # 静态 .a:路径确定(loader-build/src/loader/),无 SOVERSION 符号链变体
+          # (src/loader/CMakeLists.txt L172 if(ANDROID) 分支本就跳过版本符号链),
+          # 直接链入 libhello_gt.so,免二次打包与 SONAME 匹配问题。
+          echo "== loader-build 内全部库产物(*.so/*.so.*/ *.a):"
+          find loader-build \( -name '*.so' -o -name '*.so.*' -o -name '*.a' \) -exec ls -la {} \; || true
+          LOADER="$(find loader-build -name 'libopenxr_loader.a' | sort | head -1)"
+          if [ -z "$LOADER" ]; then
+            echo "== [ERR] 未找到 libopenxr_loader.a;loader-build 全文件清单(去 CMakeFiles):"
+            find loader-build -type f | grep -v '/CMakeFiles/' | head -150 || true
+            exit 1
+          fi
+          INC=""
+          for cand in loader-build/include oxr-src/include; do
+            if [ -f "$cand/openxr/openxr_platform.h" ] && [ -f "$cand/openxr/openxr.h" ]; then
+              INC="$cand"; break
+            fi
+          done
+          if [ -z "$INC" ]; then
+            echo "== [ERR] 两候选(loader-build/include、oxr-src/include)均无完整头文件;openxr_platform.h 实际分布:"
+            find loader-build oxr-src -name 'openxr_platform.h' || true
+            exit 1
+          fi
           echo "GT_LOADER=$LOADER"  >> "$GITHUB_ENV"
           echo "GT_INCLUDE=$INC"    >> "$GITHUB_ENV"
-          ls -la "$LOADER"
+          echo "LOADER=$LOADER"; echo "INC=$INC"
 
-      - name: 编译 hello_gt(NativeActivity glue + 主源 → libhello_gt.so)
+      - name: 编译 hello_gt(NativeActivity glue + 主源 → libhello_gt.so;静态内置 loader)
         run: |
           NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
           CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
@@ -209,10 +234,10 @@ jobs:
             -c xr/hello/app/src/hello_gt.c -o hello_gt.o
           "$CC" -target aarch64-linux-android26 -shared \
             -Wl,--no-undefined -Wl,-soname,libhello_gt.so \
-            hello_gt.o glue.o -lEGL -lGLESv3 -landroid -llog \
-            -L"$(dirname "$GT_LOADER")" -lopenxr_loader \
+            hello_gt.o glue.o "$GT_LOADER" \
+            -lEGL -lGLESv3 -landroid -llog -ldl -lm \
             -o out/lib/arm64-v8a/libhello_gt.so
-          cp "$GT_LOADER" out/lib/arm64-v8a/
+          ls -la out/lib/arm64-v8a/
 
       - name: aapt 打包 + zipalign + apksigner(debug 签名)
         run: |
