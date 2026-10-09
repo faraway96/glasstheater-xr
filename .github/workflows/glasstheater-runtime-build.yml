@@ -88,18 +88,19 @@ jobs:
           key: gradle-monado-${{ env.MONADO_COMMIT }}-${{ hashFiles('.github/workflows/glasstheater-runtime-build.yml') }}
           restore-keys: gradle-monado-${{ env.MONADO_COMMIT }}-
 
-      - name: 缓存 Eigen 兜底(仅 apt 失败时 gradle 会走 gitlab.com 下载)
+      - name: 拉取 monado 并锁定 a6d31c6(全量 clone:git describe 需要 tag 算 versionCode)
+        run: |
+          rm -rf monado
+          git clone "$MONADO_REPO" monado
+          git -C monado checkout "$MONADO_COMMIT"
+          git -C monado describe --always --long --match 'v*'
+
+      - name: 缓存 Eigen 兜底(仅 apt 失败时 gradle 会走 gitlab.com 下载;置于 clone 之后——run#3 实证缓存恢复先建 monado/ 目录树致 clone 撞车)
         uses: actions/cache@v4
         with:
           path: monado/src/xrt/targets/openxr_android/build/intermediates
           key: eigen-5.0.0-${{ runner.os }}
         continue-on-error: true
-
-      - name: 拉取 monado 并锁定 a6d31c6(全量 clone:git describe 需要 tag 算 versionCode)
-        run: |
-          git clone "$MONADO_REPO" monado
-          git -C monado checkout "$MONADO_COMMIT"
-          git -C monado describe --always --long --match 'v*'
 
       - name: 应用 GlassTheater P1a patch(含 broker 烤入)
         run: |
@@ -161,15 +162,21 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Gradle(OpenXR-SDK-Source 无 gradlew wrapper,run#3 exit127 实证;runner 侧装 Gradle)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
       - name: 拉取 OpenXR-SDK-Source(锁 release-1.1.46)
         run: |
+          rm -rf openxr-sdk
           git clone --depth 1 -b release-1.1.46 https://github.com/KhronosGroup/OpenXR-SDK-Source.git openxr-sdk
 
       - name: 构建 loader 与 hello_xr(Android gradle 工程)
         working-directory: openxr-sdk
         run: |
-          # 首选:根工程一把梭;若 task 名不符,改为 ./gradlew projects 探明后再指名。
-          ./gradlew --no-daemon :src:tests:hello_xr:assembleDebug || ./gradlew --no-daemon assembleDebug
+          # 仓库无 gradlew → 用 setup-gradle 的 gradle 命令;task 名不符再按输出修
+          gradle --no-daemon :src:tests:hello_xr:assembleDebug || gradle --no-daemon assembleDebug
 
       - name: 上传 hello_xr APK
         uses: actions/upload-artifact@v4
