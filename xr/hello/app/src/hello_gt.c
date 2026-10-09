@@ -12,7 +12,7 @@
  * 头文件依据:apk_work/monado_study/monado/src/external/openxr_includes/openxr/
  * (Monado a6d31c6 vendored,OpenXR 1.1.58)。
  * 状态:结构/枚举名已对照 vendored 头逐一核实;**未做编译与真机验证**(本机无 NDK/clang,
- * 见 xr/hello/README.md 验证状态节)——装机调试期标 /* P1b */ 处为预期打磨点。
+ * 见 xr/hello/README.md 验证状态节)——装机调试期标「P1b」处为预期打磨点。
  *
  * 构建:xr/hello/build_hello_apk.sh(需 NDK r27;链接 -lEGL -lGLESv2|v3 -landroid -llog,
  * 并编译 NDK sources/android/native_app_glue/android_native_app_glue.c)。
@@ -306,7 +306,7 @@ init_xr(Engine *e)
 	sci.type = XR_TYPE_SESSION_CREATE_INFO;
 	sci.next = &binding;
 	sci.systemId = e->system_id;
-	XR_CHECK(xrCreateSession(&sci, &e->session), "xrCreateSession");
+	XR_CHECK(xrCreateSession(e->instance, &sci, &e->session), "xrCreateSession");
 
 	/* 参考空间 */
 	XrReferenceSpaceCreateInfo rsi = {0};
@@ -570,9 +570,10 @@ android_main(struct android_app *app)
 	while (app->destroyRequested == 0) {
 		int events = 0;
 		struct android_poll_source *source = NULL;
-		/* 阻塞等事件;XR 帧循环节奏由 runtime 的 xrWaitFrame 掌握 */
-		while (ALooper_pollAll(g_engine.session_running ? 0 : -1, NULL, &events,
-		                       (void **)&source) >= 0) {
+		/* ALooper_pollOnce(NDK27 标记 pollAll obsoleted,语义等价:单事件返回);
+		 * 阻塞等事件;XR 帧循环节奏由 runtime 的 xrWaitFrame 掌握 */
+		while (ALooper_pollOnce(g_engine.session_running ? 0 : -1, NULL, &events,
+		                        (void **)&source) >= 0) {
 			if (source)
 				source->process(app, source);
 			poll_xr_events(&g_engine);
