@@ -232,7 +232,10 @@ jobs:
             -DXR_USE_PLATFORM_ANDROID -DXR_USE_GRAPHICS_API_OPENGL_ES \
             -I"$GT_INCLUDE" -I"$NDK/sources/android/native_app_glue" \
             -c xr/hello/app/src/hello_gt.c -o hello_gt.o
-          "$CC" -target aarch64-linux-android26 -shared \
+          # 链接用 NDK clang++ 包装器 + -static-libstdc++:loader 档案内 jsoncpp/jnipp
+          # 为 C++ 代码,引用 libc++ 符号;C 驱动不自动补链,--no-undefined 必炸。
+          CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          "$CXX" -shared -static-libstdc++ \
             -Wl,--no-undefined -Wl,-soname,libhello_gt.so \
             hello_gt.o glue.o "$GT_LOADER" \
             -lEGL -lGLESv3 -landroid -llog -ldl -lm \
