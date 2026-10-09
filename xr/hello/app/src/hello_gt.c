@@ -1,0 +1,574 @@
+/*
+ * hello_gt.c — GlassTheater P1a OpenXR hello-world(最小骨架)
+ *
+ * 目标(docs/10 §4.2 P1a):手机自带传感器(accel+gyro,由 Monado 上游 android_device
+ * 融合)驱动一个旋转 cube,合成画面经 Monado 合成器悬浮窗落在手机屏(display 0,
+ * comp_window_android.c 上游硬编码 display_id=0)。不写传感器代码、不碰眼镜。
+ *
+ * 形态:android.app.NativeActivity 直接绑本 so(manifest android:hasCode="false"),
+ * 零 Java;图形走 XR_KHR_opengl_es_enable 的 GL-texture swapchain 路径(hello_xr
+ * OpenGLES 插件同款),不依赖 XR_KHR_android_surface_swapchain。
+ *
+ * 头文件依据:apk_work/monado_study/monado/src/external/openxr_includes/openxr/
+ * (Monado a6d31c6 vendored,OpenXR 1.1.58)。
+ * 状态:结构/枚举名已对照 vendored 头逐一核实;**未做编译与真机验证**(本机无 NDK/clang,
+ * 见 xr/hello/README.md 验证状态节)——装机调试期标 /* P1b */ 处为预期打磨点。
+ *
+ * 构建:xr/hello/build_hello_apk.sh(需 NDK r27;链接 -lEGL -lGLESv2|v3 -landroid -llog,
+ * 并编译 NDK sources/android/native_app_glue/android_native_app_glue.c)。
+ */
+
+#include <android/log.h>
+#include <android/native_activity.h>
+#include <android_native_app_glue.h>
+
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+
+#include <math.h>
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LOG_TAG "hello_gt"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#define XR_CHECK(x, msg)                                                                     \
+	do {                                                                                     \
+		XrResult _r = (x);                                                                   \
+		if (XR_FAILED(_r)) {                                                                 \
+			/* P1b: 有 instance 后可换 xrResultToString(instance, _r, buf) 出可读串 */         \
+			LOGE("%s failed: code %d", msg, (int)_r);                                        \
+			return _r;                                                                       \
+		}                                                                                    \
+	} while (0)
+
+typedef struct Swapchain {
+	XrSwapchain handle;
+	uint32_t width;
+	uint32_t height;
+	uint32_t image_count;
+	GLuint *images; /* XrSwapchainImageOpenGLESKHR.image */
+	GLuint *fbos;
+} Swapchain;
+
+typedef struct Engine {
+	ANativeActivity *activity;
+	EGLDisplay egl_display;
+	EGLContext egl_context;
+	EGLConfig egl_config;
+
+	XrInstance instance;
+	XrSystemId system_id;
+	XrSession session;
+	XrSpace view_space;
+	XrSpace local_space;
+	XrEnvironmentBlendMode blend_mode;
+	bool session_running;
+
+	XrViewConfigurationView views[2];
+	Swapchain eye_swapchains[2];
+
+	GLuint program;
+	GLint u_mvp;
+	GLint a_pos;
+	GLint a_color;
+	GLuint vbo;
+	GLuint ibo;
+	float angle;
+} Engine;
+
+static Engine g_engine;
+
+/* ---------------------------------------------------------------- 小矩阵库 */
+
+typedef float mat4[16];
+
+static void
+mat4_identity(mat4 m)
+{
+	memset(m, 0, sizeof(mat4));
+	m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
+
+static void
+mat4_mul(mat4 out, const mat4 a, const mat4 b)
+{
+	mat4 r;
+	for (int c = 0; c < 4; c++)
+		for (int r_i = 0; r_i < 4; r_i++) {
+			float s = 0.0f;
+			for (int k = 0; k < 4; k++)
+				s += a[k * 4 + r_i] * b[c * 4 + k];
+			r[c * 4 + r_i] = s;
+		}
+	memcpy(out, r, sizeof(mat4));
+}
+
+/* XrFovf(角度制 tan 表示)→ OpenGL 列主序投影矩阵 */
+static void
+mat4_fov_projection(const XrFovf *fov, float near_z, float far_z, mat4 m)
+{
+	const float t = tanf(fov->angleUp);
+	const float b = -tanf(fov->angleDown);
+	const float l = -tanf(fov->angleLeft);
+	const float r = tanf(fov->angleRight);
+	mat4_identity(m);
+	m[0] = 2.0f / (r - l);
+	m[5] = 2.0f / (t - b);
+	m[8] = (r + l) / (r - l);
+	m[9] = (t + b) / (t - b);
+	m[10] = -(far_z + near_z) / (far_z - near_z);
+	m[11] = -1.0f;
+	m[14] = -(2.0f * far_z * near_z) / (far_z - near_z);
+}
+
+/* 单元四元数(XrQuaternionf,w 在前)→ 3x3 旋转,写入 4x4 上角 */
+static void
+mat4_from_quat_translation(mat4 m, const XrPosef *pose)
+{
+	const float x = pose->orientation.x, y = pose->orientation.y, z = pose->orientation.z,
+	            w = pose->orientation.w;
+	mat4_identity(m);
+	m[0] = 1 - 2 * (y * y + z * z);
+	m[1] = 2 * (x * y + w * z);
+	m[2] = 2 * (x * z - w * y);
+	m[4] = 2 * (x * y - w * z);
+	m[5] = 1 - 2 * (x * x + z * z);
+	m[6] = 2 * (y * z + w * x);
+	m[8] = 2 * (x * z + w * y);
+	m[9] = 2 * (y * z - w * x);
+	m[10] = 1 - 2 * (x * x + y * y);
+	/* view = R^T * T(-p) */
+	const float px = pose->position.x, py = pose->position.y, pz = pose->position.z;
+	m[12] = -(m[0] * px + m[4] * py + m[8] * pz);
+	m[13] = -(m[1] * px + m[5] * py + m[9] * pz);
+	m[14] = -(m[2] * px + m[6] * py + m[10] * pz);
+}
+
+/* ---------------------------------------------------------------- GL cube */
+
+static const GLfloat k_cube_vertices[] = {
+    /* 位置(±0.5) + 每面颜色 */ /* clang-format off */
+    -0.5f, -0.5f,  0.5f, 1.0f, 0.2f, 0.2f,
+     0.5f, -0.5f,  0.5f, 1.0f, 0.2f, 0.2f,
+     0.5f,  0.5f,  0.5f, 1.0f, 0.2f, 0.2f,
+    -0.5f,  0.5f,  0.5f, 1.0f, 0.2f, 0.2f,
+    -0.5f, -0.5f, -0.5f, 0.2f, 1.0f, 0.2f,
+     0.5f, -0.5f, -0.5f, 0.2f, 1.0f, 0.2f,
+     0.5f,  0.5f, -0.5f, 0.2f, 1.0f, 0.2f,
+    -0.5f,  0.5f, -0.5f, 0.2f, 1.0f, 0.2f,
+    -0.5f, -0.5f, -0.5f, 0.2f, 0.2f, 1.0f,
+    -0.5f,  0.5f, -0.5f, 0.2f, 0.2f, 1.0f,
+    -0.5f,  0.5f,  0.5f, 0.2f, 0.2f, 1.0f,
+    -0.5f, -0.5f,  0.5f, 0.2f, 0.2f, 1.0f,
+     0.5f, -0.5f, -0.5f, 1.0f, 1.0f, 0.2f,
+     0.5f,  0.5f, -0.5f, 1.0f, 1.0f, 0.2f,
+     0.5f,  0.5f,  0.5f, 1.0f, 1.0f, 0.2f,
+     0.5f, -0.5f,  0.5f, 1.0f, 1.0f, 0.2f,
+     0.5f, -0.5f, -0.5f, 1.0f, 0.2f, 1.0f,
+     0.5f, -0.5f,  0.5f, 1.0f, 0.2f, 1.0f,
+     0.5f,  0.5f,  0.5f, 1.0f, 0.2f, 1.0f,
+     0.5f,  0.5f, -0.5f, 1.0f, 0.2f, 1.0f,
+    -0.5f,  0.5f, -0.5f, 0.2f, 1.0f, 1.0f,
+    -0.5f,  0.5f,  0.5f, 0.2f, 1.0f, 1.0f,
+     0.5f,  0.5f,  0.5f, 0.2f, 1.0f, 1.0f,
+     0.5f,  0.5f, -0.5f, 0.2f, 1.0f, 1.0f,
+};
+
+static const GLushort k_cube_indices[] = {
+    0, 1, 2, 0, 2, 3,      4, 5, 6, 4, 6, 7,      8, 9, 10, 8, 10, 11,
+    12, 13, 14, 12, 14, 15, 16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23,
+};
+
+static GLuint
+compile_shader(GLenum type, const char *src)
+{
+	GLuint s = glCreateShader(type);
+	glShaderSource(s, 1, &src, NULL);
+	glCompileShader(s);
+	GLint ok = 0;
+	glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+	if (!ok) {
+		char log[512];
+		glGetShaderInfoLog(s, sizeof(log), NULL, log);
+		LOGE("shader compile: %s", log);
+	}
+	return s;
+}
+
+static XrResult
+init_gl(Engine *e)
+{
+	const char *vs = "attribute vec3 a_pos; attribute vec3 a_color; uniform mat4 u_mvp;"
+	                 "varying vec3 v_color; void main(){ v_color=a_color;"
+	                 " gl_Position=u_mvp*vec4(a_pos,1.0); }";
+	const char *fs = "precision mediump float; varying vec3 v_color;"
+	                 " void main(){ gl_FragColor=vec4(v_color,1.0); }";
+	GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
+	GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
+	e->program = glCreateProgram();
+	glAttachShader(e->program, v);
+	glAttachShader(e->program, f);
+	glLinkProgram(e->program);
+	e->u_mvp = glGetUniformLocation(e->program, "u_mvp");
+	e->a_pos = glGetAttribLocation(e->program, "a_pos");
+	e->a_color = glGetAttribLocation(e->program, "a_color");
+
+	glGenBuffers(1, &e->vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof(k_cube_vertices), k_cube_vertices, GL_STATIC_DRAW);
+	glGenBuffers(1, &e->ibo);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, e->ibo);
+	glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(k_cube_indices), k_cube_indices, GL_STATIC_DRAW);
+	return XR_SUCCESS;
+}
+
+/* ---------------------------------------------------------------- OpenXR */
+
+static XrResult
+init_loader(Engine *e)
+{
+	/* XR_KHR_loader_init_android:vendored openxr_platform.h L451,
+	 * XrLoaderInitInfoAndroidKHR{applicationVM, applicationContext};native_app_glue 的
+	 * activity->vm / activity->clazz 即 VM 与 Context。 */
+	PFN_xrInitializeLoaderKHR init_loader = NULL;
+	xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", (PFN_xrVoidFunction *)&init_loader);
+	if (!init_loader)
+		return XR_ERROR_INITIALIZATION_FAILED;
+	XrLoaderInitInfoAndroidKHR info = {0};
+	info.type = XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR;
+	info.applicationVM = e->activity->vm;
+	info.applicationContext = e->activity->clazz;
+	return init_loader((const XrLoaderInitInfoBaseHeaderKHR *)&info);
+}
+
+static XrResult
+init_xr(Engine *e)
+{
+	XR_CHECK(init_loader(e), "xrInitializeLoaderKHR");
+
+	const char *extensions[] = {
+	    XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,   /* GLES 图形绑定 */
+	    XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, /* Android 实例创建 */
+	};
+	XrInstanceCreateInfo ici = {0};
+	ici.type = XR_TYPE_INSTANCE_CREATE_INFO;
+	strcpy(ici.applicationInfo.applicationName, "GlassTheater Hello");
+	ici.applicationInfo.applicationVersion = 1;
+	ici.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
+	ici.enabledExtensionCount = 2;
+	ici.enabledExtensionNames = extensions;
+	XR_CHECK(xrCreateInstance(&ici, &e->instance), "xrCreateInstance");
+
+	XrSystemGetInfo sgi = {0};
+	sgi.type = XR_TYPE_SYSTEM_GET_INFO;
+	sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+	XR_CHECK(xrGetSystem(e->instance, &sgi, &e->system_id), "xrGetSystem");
+
+	/* GLES 要求(vendored 头:XrGraphicsRequirementsOpenGLESKHR in openxr_platform.h) */
+	PFN_xrGetOpenGLESGraphicsRequirementsKHR get_req = NULL;
+	XR_CHECK(xrGetInstanceProcAddr(e->instance, "xrGetOpenGLESGraphicsRequirementsKHR",
+	                               (PFN_xrVoidFunction *)&get_req),
+	         "GetInstanceProcAddr(GLES requirements)");
+	XrGraphicsRequirementsOpenGLESKHR req = {0};
+	req.type = XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR;
+	XR_CHECK(get_req(e->instance, e->system_id, &req), "GetOpenGLESGraphicsRequirements");
+
+	/* EGL surfaceless(Adreno 支持);pbuffer 回退为 P1b 备忘 */
+	e->egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	eglInitialize(e->egl_display, NULL, NULL);
+	const EGLint cfg_attrs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
+	EGLConfig cfg;
+	EGLint n = 0;
+	eglChooseConfig(e->egl_display, cfg_attrs, &cfg, 1, &n);
+	e->egl_config = cfg;
+	const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+	e->egl_context = eglCreateContext(e->egl_display, cfg, EGL_NO_CONTEXT, ctx_attrs);
+	if (e->egl_context == EGL_NO_CONTEXT) {
+		LOGE("eglCreateContext failed");
+		return XR_ERROR_INITIALIZATION_FAILED;
+	}
+	/* 与 runtime 要求的 GLES 版本比对 */
+	if ((uint64_t)req.maxApiVersionSupported < XR_MAKE_VERSION(3, 0, 0)) {
+		LOGE("runtime GLES max version too low: %lld", (long long)req.maxApiVersionSupported);
+		return XR_ERROR_INITIALIZATION_FAILED;
+	}
+
+	XrGraphicsBindingOpenGLESAndroidKHR binding = {0};
+	binding.type = XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR;
+	binding.display = e->egl_display;
+	binding.config = e->egl_config;
+	binding.context = e->egl_context;
+
+	XrSessionCreateInfo sci = {0};
+	sci.type = XR_TYPE_SESSION_CREATE_INFO;
+	sci.next = &binding;
+	sci.systemId = e->system_id;
+	XR_CHECK(xrCreateSession(&sci, &e->session), "xrCreateSession");
+
+	/* 参考空间 */
+	XrReferenceSpaceCreateInfo rsi = {0};
+	rsi.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
+	rsi.poseInReferenceSpace.orientation.w = 1.0f;
+	rsi.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+	XR_CHECK(xrCreateReferenceSpace(e->session, &rsi, &e->view_space), "view space");
+	rsi.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+	XR_CHECK(xrCreateReferenceSpace(e->session, &rsi, &e->local_space), "local space");
+
+	/* 视图配置与 swapchain */
+	uint32_t view_count = 2;
+	XR_CHECK(xrEnumerateViewConfigurationViews(e->instance, e->system_id,
+	                                           XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+	                                           2, &view_count, e->views),
+	         "EnumerateViewConfigurationViews");
+
+	uint32_t format = 0;
+	xrEnumerateSwapchainFormats(e->session, 1, &format, (int64_t *)&format); /* 取第一个即可, P1b */
+	for (uint32_t eye = 0; eye < 2; eye++) {
+		Swapchain *sw = &e->eye_swapchains[eye];
+		XrSwapchainCreateInfo sci2 = {0};
+		sci2.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
+		sci2.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+		sci2.format = format;
+		sci2.sampleCount = e->views[eye].recommendedSwapchainSampleCount;
+		sci2.width = e->views[eye].recommendedImageRectWidth;
+		sci2.height = e->views[eye].recommendedImageRectHeight;
+		sci2.faceCount = 1;
+		sci2.arraySize = 1;
+		sci2.mipCount = 1;
+		XR_CHECK(xrCreateSwapchain(e->session, &sci2, &sw->handle), "CreateSwapchain");
+		sw->width = sci2.width;
+		sw->height = sci2.height;
+		xrEnumerateSwapchainImages(sw->handle, 0, &sw->image_count, NULL);
+		XrSwapchainImageOpenGLESKHR *images =
+		    calloc(sw->image_count, sizeof(XrSwapchainImageOpenGLESKHR));
+		for (uint32_t i = 0; i < sw->image_count; i++)
+			images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR;
+		xrEnumerateSwapchainImages(sw->handle, sw->image_count, &sw->image_count,
+		                           (XrSwapchainImageBaseHeader *)images);
+		sw->images = calloc(sw->image_count, sizeof(GLuint));
+		sw->fbos = calloc(sw->image_count, sizeof(GLuint));
+		for (uint32_t i = 0; i < sw->image_count; i++) {
+			sw->images[i] = (GLuint)images[i].image;
+			glGenFramebuffers(1, &sw->fbos[i]);
+		}
+		free(images);
+	}
+
+	/* 混合模式 */
+	uint32_t blend_count = 0;
+	xrEnumerateEnvironmentBlendModes(e->instance, e->system_id,
+	                                 XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 1,
+	                                 &blend_count, &e->blend_mode);
+
+	init_gl(e);
+	LOGI("xr init ok: system %llu, swapchain %ux%u, blend %d",
+	     (unsigned long long)e->system_id, e->eye_swapchains[0].width,
+	     e->eye_swapchains[0].height, (int)e->blend_mode);
+	return XR_SUCCESS;
+}
+
+static void
+render_view(Engine *e, uint32_t eye, const XrCompositionLayerProjectionView *layer_view)
+{
+	Swapchain *sw = &e->eye_swapchains[eye];
+	uint32_t idx = 0;
+	xrAcquireSwapchainImage(sw->handle, NULL, &idx);
+	XrSwapchainImageWaitInfo wait_info = {0};
+	wait_info.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO;
+	wait_info.timeout = 500000000; /* 500ms */
+	xrWaitSwapchainImage(sw->handle, &wait_info);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, sw->fbos[idx]);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sw->images[idx], 0);
+	glViewport(0, 0, (GLsizei)sw->width, (GLsizei)sw->height);
+	glClearColor(0.05f, 0.05f, 0.10f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+
+	mat4 proj, view, model, rot, vp, mvp;
+	mat4_fov_projection(&layer_view->fov, 0.05f, 100.0f, proj);
+	mat4_from_quat_translation(view, &layer_view->pose);
+	mat4_identity(model);
+	mat4_identity(rot);
+	/* 自转 cube:绕 Y 轴转 g_angle,摆在眼前 -2m */
+	const float c = cosf(e->angle), s = sinf(e->angle);
+	rot[0] = c, rot[2] = s, rot[8] = -s, rot[10] = c;
+	mat4_mul(model, rot, model);
+	model[12] = 0.0f;
+	model[13] = 0.0f;
+	model[14] = -2.0f;
+	mat4_mul(vp, proj, view);
+	mat4_mul(mvp, vp, model);
+
+	glUseProgram(e->program);
+	glUniformMatrix4fv(e->u_mvp, 1, GL_FALSE, mvp);
+	glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, e->ibo);
+	glEnableVertexAttribArray((GLuint)e->a_pos);
+	glVertexAttribPointer((GLuint)e->a_pos, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat), (const void *)0);
+	glEnableVertexAttribArray((GLuint)e->a_color);
+	glVertexAttribPointer((GLuint)e->a_color, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat),
+	                      (const void *)(3 * sizeof(GLfloat)));
+	glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, 0);
+
+	xrReleaseSwapchainImage(sw->handle, NULL);
+}
+
+static XrResult
+frame_loop(Engine *e)
+{
+	XrFrameState frame_state = {0};
+	frame_state.type = XR_TYPE_FRAME_STATE;
+	XrFrameWaitInfo wait_info = {0};
+	wait_info.type = XR_TYPE_FRAME_WAIT_INFO;
+	XR_CHECK(xrWaitFrame(e->session, &wait_info, &frame_state), "xrWaitFrame");
+	XrFrameBeginInfo begin_info = {0};
+	begin_info.type = XR_TYPE_FRAME_BEGIN_INFO;
+	XR_CHECK(xrBeginFrame(e->session, &begin_info), "xrBeginFrame");
+
+	e->angle += 0.01f;
+
+	XrCompositionLayerProjectionView layer_views[2] = {0};
+	bool render = e->session_running && frame_state.shouldRender;
+	if (render) {
+		XrViewState view_state = {0};
+		view_state.type = XR_TYPE_VIEW_STATE;
+		XrViewLocateInfo vli = {0};
+		vli.type = XR_TYPE_VIEW_LOCATE_INFO;
+		vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+		vli.displayTime = frame_state.predictedDisplayTime;
+		vli.space = e->local_space;
+		XrView xr_views[2] = {{0}, {0}};
+		xr_views[0].type = xr_views[1].type = XR_TYPE_VIEW;
+		uint32_t located = 0;
+		XR_CHECK(xrLocateViews(e->session, &vli, &view_state, 2, &located, xr_views),
+		         "xrLocateViews");
+		for (uint32_t eye = 0; eye < 2 && eye < located; eye++) {
+			layer_views[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+			layer_views[eye].pose = xr_views[eye].pose;
+			layer_views[eye].fov = xr_views[eye].fov;
+			layer_views[eye].subImage.swapchain = e->eye_swapchains[eye].handle;
+			layer_views[eye].subImage.imageRect.extent.width = (int32_t)e->eye_swapchains[eye].width;
+			layer_views[eye].subImage.imageRect.extent.height = (int32_t)e->eye_swapchains[eye].height;
+			render_view(e, eye, &layer_views[eye]);
+		}
+	}
+
+	XrCompositionLayerProjection proj_layer = {0};
+	proj_layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+	proj_layer.space = e->local_space;
+	proj_layer.viewCount = 2;
+	proj_layer.views = layer_views;
+
+	const XrCompositionLayerBaseHeader *layers[1] = {(const XrCompositionLayerBaseHeader *)&proj_layer};
+	XrFrameEndInfo end_info = {0};
+	end_info.type = XR_TYPE_FRAME_END_INFO;
+	end_info.displayTime = frame_state.predictedDisplayTime;
+	end_info.environmentBlendMode = e->blend_mode;
+	end_info.layerCount = render ? 1 : 0;
+	end_info.layers = render ? layers : NULL;
+	XR_CHECK(xrEndFrame(e->session, &end_info), "xrEndFrame");
+	return XR_SUCCESS;
+}
+
+static void
+handle_session_state(Engine *e, XrSessionState new_state)
+{
+	switch (new_state) {
+	case XR_SESSION_STATE_READY: {
+		XrSessionBeginInfo sbi = {0};
+		sbi.type = XR_TYPE_SESSION_BEGIN_INFO;
+		sbi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+		if (XR_FAILED(xrBeginSession(e->session, &sbi)))
+			LOGE("xrBeginSession failed");
+		else
+			e->session_running = true;
+		break;
+	}
+	case XR_SESSION_STATE_STOPPING:
+		e->session_running = false;
+		xrEndSession(e->session);
+		break;
+	case XR_SESSION_STATE_LOSS_PENDING:
+	case XR_SESSION_STATE_EXITING:
+		e->session_running = false;
+		break;
+	default:
+		break;
+	}
+}
+
+static void
+app_cmd(struct android_app *app, int32_t cmd)
+{
+	Engine *e = (Engine *)app->userData;
+	switch (cmd) {
+	case APP_CMD_START:
+		if (!e->instance) {
+			if (XR_FAILED(init_xr(e))) {
+				LOGE("xr init failed — 检查:runtime APK 已装?broker 可查?设置已开悬浮窗授权");
+				ANativeActivity_finish(app->activity);
+			}
+		}
+		break;
+	case APP_CMD_DESTROY:
+		memset(e, 0, sizeof(*e));
+		break;
+	default:
+		break;
+	}
+}
+
+static void
+poll_xr_events(Engine *e)
+{
+	XrEventDataBuffer event = {0};
+	event.type = XR_TYPE_EVENT_DATA_BUFFER;
+	while (xrPollEvent(e->instance, &event) == XR_SUCCESS) {
+		switch (event.type) {
+		case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
+			const XrEventDataSessionStateChanged *s =
+			    (const XrEventDataSessionStateChanged *)&event;
+			if (s->session == e->session)
+				handle_session_state(e, s->state);
+			break;
+		}
+		case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
+			e->session_running = false;
+			return;
+		default:
+			break;
+		}
+		event.type = XR_TYPE_EVENT_DATA_BUFFER;
+		event.next = NULL;
+	}
+}
+
+void
+android_main(struct android_app *app)
+{
+	memset(&g_engine, 0, sizeof(g_engine));
+	g_engine.activity = app->activity;
+	app->userData = &g_engine;
+	app->onAppCmd = app_cmd;
+
+	LOGI("hello_gt start — expecting Monado runtime via Khronos broker");
+	while (app->destroyRequested == 0) {
+		int events = 0;
+		struct android_poll_source *source = NULL;
+		/* 阻塞等事件;XR 帧循环节奏由 runtime 的 xrWaitFrame 掌握 */
+		while (ALooper_pollAll(g_engine.session_running ? 0 : -1, NULL, &events,
+		                       (void **)&source) >= 0) {
+			if (source)
+				source->process(app, source);
+			poll_xr_events(&g_engine);
+			if (app->destroyRequested)
+				break;
+		}
+		if (g_engine.session_running)
+			frame_loop(&g_engine); /* P1b:含 XR_ERROR_SESSION_LOST 恢复路径 */
+	}
+}

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GlassTheater P1a OpenXR hello-world:NativeActivity 零 Java(hasCode=false),
+     so 名 hello_gt 由 meta-data 指定。应用落 display 0(手机屏);XR 画面由 Monado
+     合成器悬浮窗(comp display_id=0 上游硬编码)叠加显示。不请求眼镜相关任何能力。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.glasstheater.hello"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="31" />
+
+    <!-- 与 monado openxr_android manifest 对齐的传感器/VR 特性声明(required=false) -->
+    <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="false" />
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+
+    <!-- OpenXR 客户端要经 Khronos broker 查询 runtime:声明可见性查询(Android 11+)。
+         注意:这是"第三方应用如何配置才能发现我们 runtime"的最小示范,P1b 实测
+         "不声明时是否仍可经 GameLauncher URI grant 兜底"。 -->
+    <queries>
+        <provider
+            android:name="org.glasstheater.monado.RuntimeBroker"
+            android:authorities="org.khronos.openxr.system_runtime_broker" />
+    </queries>
+
+    <application
+        android:label="GT Hello XR"
+        android:hasCode="false"
+        android:allowBackup="false">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:label="GT Hello XR"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="hello_gt" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

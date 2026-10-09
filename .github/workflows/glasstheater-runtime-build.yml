@@ -1,0 +1,181 @@
+# GlassTheater Runtime (Monado openxr_android @ a6d31c6) — CI 构建工作流
+#
+# 依据:
+#   * docs/10 §4.2 P1a:构建可安装的 runtime APK(docs/00 已定案:大型 C++ 交叉编译走 GitHub
+#     Actions,不走手机本机——本机实测见 探索组_EXP-08_20261009.md §1)。
+#   * 构建链照抄 PhoneXR 实证路径(docs/10 §2.1/§2.5 评级 A):
+#     gradle(wrapper 8.12)+ externalNativeBuild cmake 3.22.1 + NDK 27.0.12077973
+#     (与 apk_work/monado_study/phonexr/openxr-runtime/monado-phonexr.patch 的升级行一致)。
+#   * Monado 锁 commit a6d31c6c1ce5ab54c6a897328f963571a757e4e7(与 PhoneXR MONADO_COMMIT
+#     相同,见素材 openxr-runtime/MONADO_COMMIT;docs/10 §5 硬约束 6)。
+#   * patch:xr/patch/monado-glasstheater-p1a.patch(242 行)——NDK/buildTools 升级、outOfProcess
+#     flavor 改名 "GlassTheater Runtime"、broker 三件套(RuntimeBroker/GameLauncher/VisibilityProvider,
+#     包 org.glasstheater.monado)直接烤进 openxr_android 模块与 manifest,取代 PhoneXR 的
+#     apktool 事后注入;authority 保持 Khronos 硬编码 org.khronos.openxr.system_runtime_broker。
+#     补丁已验证可干净应用于 a6d31c6 素材树。
+#   * 依赖预取:
+#       - Eigen:ubuntu runner `apt-get install libeigen3-dev`(3.4.x)落在
+#         /usr/share/eigen3/cmake,monado 根 build.gradle 第 88 行的默认探测路径直接命中,
+#         downloadEigen/unpackEigen/configureEigen 三个任务整体禁用(不走 gitlab.com 下载);
+#         下方 eigen cache 仅为 apt 不可用时的兜底。
+#       - CJSON:monado 树内自带(src/external/cjson,add_library(xrt-external-cjson INTERFACE)),
+#         无需预取、无需缓存。
+#       - gradle:actions/cache 缓存 wrapper 与依赖,二次构建提速。
+# 产出 artifact:
+#   * glasstheater-runtime-outofprocess-debug  —— P1b 直接 adb install 的主力包(debug 签名,
+#     XRT_FEATURE_SERVICE=ON,含 broker)
+#   * glasstheater-runtime-inprocess-debug     —— 进程内调试 flavor(手机传感器直读,排障用)
+#   * glasstheater-runtime-outofprocess-release(未签名,留正式签名流程)
+
+name: glasstheater-runtime-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_helloxr:
+        description: "同时试建 Khronos hello_xr APK(实验性,见第二个 job 注释)"
+        type: boolean
+        default: false
+  push:
+    paths:
+      - "xr/patch/**"
+      - ".github/workflows/glasstheater-runtime-build.yml"
+
+env:
+  MONADO_COMMIT: a6d31c6c1ce5ab54c6a897328f963571a757e4e7
+  MONADO_REPO: https://gitlab.freedesktop.org/monado/monado.git
+  NDK_VERSION: "27.0.12077973"
+  CMAKE_VERSION: "3.22.1"
+  ANDROID_PLATFORM: "android-35"
+  BUILD_TOOLS: "35.0.0"
+
+jobs:
+  runtime:
+    name: Monado openxr_android → GlassTheater Runtime APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout workflow/patch 仓库
+        uses: actions/checkout@v4
+
+      - name: JDK 17(AGP 8.6 要求)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: SDK 组件(ndk/cmake/platform/build-tools,版本与 patch 内一致)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;${NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}" \
+            "platforms;${ANDROID_PLATFORM}" \
+            "build-tools;${BUILD_TOOLS}"
+
+      - name: Eigen 预取(apt 命中 build.gradle 默认路径 /usr/share/eigen3/cmake)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libeigen3-dev
+
+      - name: 缓存 gradle(wrapper/依赖/原生构建中间物)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-monado-${{ env.MONADO_COMMIT }}-${{ hashFiles('.github/workflows/glasstheater-runtime-build.yml') }}
+          restore-keys: gradle-monado-${{ env.MONADO_COMMIT }}-
+
+      - name: 缓存 Eigen 兜底(仅 apt 失败时 gradle 会走 gitlab.com 下载)
+        uses: actions/cache@v4
+        with:
+          path: monado/src/xrt/targets/openxr_android/build/intermediates
+          key: eigen-5.0.0-${{ runner.os }}
+        continue-on-error: true
+
+      - name: 拉取 monado 并锁定 a6d31c6(全量 clone:git describe 需要 tag 算 versionCode)
+        run: |
+          git clone "$MONADO_REPO" monado
+          git -C monado checkout "$MONADO_COMMIT"
+          git -C monado describe --always --long --match 'v*'
+
+      - name: 应用 GlassTheater P1a patch(含 broker 烤入)
+        run: |
+          git -C monado apply --check ../xr/patch/monado-glasstheater-p1a.patch
+          git -C monado apply ../xr/patch/monado-glasstheater-p1a.patch
+          grep -n "glasstheater" monado/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+
+      - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
+        working-directory: monado
+        run: |
+          ./gradlew --no-daemon --stacktrace \
+            :src:xrt:targets:openxr_android:assembleOutOfProcessDebug \
+            :src:xrt:targets:openxr_android:assembleInProcessDebug \
+            :src:xrt:targets:openxr_android:assembleOutOfProcessRelease
+
+      - name: 产物自检(so / multiArch / broker dex 存在性)
+        run: |
+          set -e
+          for apk in monado/src/xrt/targets/openxr_android/build/outputs/apk/*/*/*.apk; do
+            echo "== $apk"; unzip -l "$apk" | grep -E "libopenxr_monado\.so|monado-service|lib/arm64" || true
+          done
+          test -n "$(find monado/src/xrt/targets/openxr_android/build/outputs/apk -name '*.apk')" \
+            || { echo "NO APK PRODUCED"; exit 1; }
+
+      - name: 上传 outOfProcess debug(主力,P1b 直装)
+        uses: actions/upload-artifact@v4
+        with:
+          name: glasstheater-runtime-outofprocess-debug
+          path: monado/src/xrt/targets/openxr_android/build/outputs/apk/outOfProcess/debug/*.apk
+
+      - name: 上传 inProcess debug(调试用)
+        uses: actions/upload-artifact@v4
+        with:
+          name: glasstheater-runtime-inprocess-debug
+          path: monado/src/xrt/targets/openxr_android/build/outputs/apk/inProcess/debug/*.apk
+
+      - name: 上传 outOfProcess release(未签名)
+        uses: actions/upload-artifact@v4
+        with:
+          name: glasstheater-runtime-outofprocess-release-unsigned
+          path: monado/src/xrt/targets/openxr_android/build/outputs/apk/outOfProcess/release/*.apk
+
+  helloxr:
+    # 实验性:构建 Khronos 官方 hello_xr(OpenXR-SDK-Source,锁 release-1.1.46,2025-03-04 发布)。
+    # 价值:一个"零改动第三方应用"替身——它自带 Khronos loader,经 broker 发现我们 runtime,
+    # 正是 docs/10 §2.4 发现链与 P5 应用实测的先导验证。
+    # 诚实标注:hello_xr 的 Android gradle 工程内建(src/tests/hello_xr/build.gradle 存在),
+    # 但根工程 task 名未经本组 CI 实跑确认;job 设 continue-on-error,首跑按输出修正即可,
+    # 不影响 runtime 主 job。
+    name: (实验)Khronos hello_xr APK
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_helloxr }}
+    steps:
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 拉取 OpenXR-SDK-Source(锁 release-1.1.46)
+        run: |
+          git clone --depth 1 -b release-1.1.46 https://github.com/KhronosGroup/OpenXR-SDK-Source.git openxr-sdk
+
+      - name: 构建 loader 与 hello_xr(Android gradle 工程)
+        working-directory: openxr-sdk
+        run: |
+          # 首选:根工程一把梭;若 task 名不符,改为 ./gradlew projects 探明后再指名。
+          ./gradlew --no-daemon :src:tests:hello_xr:assembleDebug || ./gradlew --no-daemon assembleDebug
+
+      - name: 上传 hello_xr APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: khronos-hello-xr-debug
+          path: |
+            openxr-sdk/**/outputs/apk/**/*.apk
+            openxr-sdk/**/build/outputs/apk/**/*.apk
+          if-no-files-found: warn

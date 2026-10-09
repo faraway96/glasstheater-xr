@@ -1,0 +1,242 @@
+diff --git a/build.gradle b/build.gradle
+index e31a9be..261193b 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -23,7 +23,7 @@ buildscript {
+         eigenFetchVersion = '5.0.0'
+ 
+         // If you update this, must also update .gitlab-ci/config.yml
+-        buildToolsVersion = '34.0.0'
++        buildToolsVersion = '35.0.0'
+ 
+         // ktfmt version
+         ktfmtVersion = "0.53"
+@@ -77,7 +77,7 @@ spotless {
+ 
+ ext {
+     cmake_version = '3.22.1'
+-    ndk_version = '26.3.11579264'
++    ndk_version = '27.0.12077973'
+     // If you update this, must also update .gitlab-ci/config.yml
+     sharedCompileSdk = 35
+     sharedTargetSdk = 31
+diff --git a/src/xrt/targets/openxr_android/build.gradle b/src/xrt/targets/openxr_android/build.gradle
+index 97df566..6cad2e1 100644
+--- a/src/xrt/targets/openxr_android/build.gradle
++++ b/src/xrt/targets/openxr_android/build.gradle
+@@ -258,7 +258,7 @@ android {
+             inProcessBaseConfig(it, "Monado In Process (Debugging)")
+         }
+         outOfProcess {
+-            outOfProcessBaseConfig(it, "Monado XR")
++            outOfProcessBaseConfig(it, "GlassTheater Runtime")
+         }
+     }
+     hilt {
+diff --git a/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml b/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+index 59d97ed..fecd235 100644
+--- a/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
++++ b/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+@@ -44,9 +44,14 @@
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
+ 
++    <!-- GlassTheater: the launcher starts third-party apps' activities by name; it has to see them.
++         Same as PhoneXR build_runtime_apk.py add_broker() — see docs/10 §2.4. -->
++    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
++
+     <application
+         android:name="org.freedesktop.monado.openxr_runtime.MonadoOpenXrApplication"
+         android:allowBackup="true"
++        android:multiArch="true"
+         android:icon="@mipmap/ic_launcher"
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:label="@string/app_name"
+@@ -84,6 +89,25 @@
+                 <action android:name="org.khronos.openxr.OpenXRRuntimeService" />
+             </intent-filter>
+         </service>
++
++        <!-- GlassTheater broker bake-in (P1a): replaces the apktool post-surgery PhoneXR used.
++             Authority is the Khronos loader's hardcoded query point; classes live in
++             src/main/java/org/glasstheater/monado/. -->
++        <provider
++            android:name="org.glasstheater.monado.RuntimeBroker"
++            android:authorities="org.khronos.openxr.system_runtime_broker"
++            android:exported="true" />
++        <provider
++            android:name="org.glasstheater.monado.VisibilityProvider"
++            android:authorities="org.glasstheater.monado.visibility"
++            android:exported="false"
++            android:grantUriPermissions="true" />
++        <activity
++            android:name="org.glasstheater.monado.GameLauncher"
++            android:exported="true"
++            android:excludeFromRecents="true"
++            android:noHistory="true"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+     </application>
+ 
+ </manifest>
+diff --git a/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/GameLauncher.java b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/GameLauncher.java
+new file mode 100644
+index 0000000..415d47b
+--- /dev/null
++++ b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/GameLauncher.java
+@@ -0,0 +1,44 @@
++package org.glasstheater.monado;
++
++import android.app.Activity;
++import android.content.ClipData;
++import android.content.ComponentName;
++import android.content.Intent;
++import android.net.Uri;
++import android.os.Bundle;
++
++/**
++ * 从 runtime 内启动第三方 OpenXR 应用,并授予其可见性(URI grant)。
++ *
++ * 改编自 PhoneXR GameLauncher(同目录素材,docs/10 §2.4 第 2 层机制):Android 11+ 的
++ * package visibility 会把 runtime 对商店应用藏起来,应用内置的 Khronos loader 因此查不到
++ * broker;从本 Activity 启动并授予 VisibilityProvider 的 content URI 读权限后,
++ * Android 让"被 grant 过 URI 的包"对它可见,broker/so/service 随之全部可见。
++ *
++ * P1a 裁剪:去掉 PhoneXR 的 VrApi(gearvr-shim)中转分支——那是把老 VrApi 游戏先转到
++ * 伪 com.oculus.systemdriver 驱动的路径,GlassTheater P1 不含 VrApi shim
++ * (docs/10 §2.5 将 gearvr-shim 评为 B/远期)。协议保持:extra "component" = "包名/类名"。
++ */
++public final class GameLauncher extends Activity {
++    public static final String EXTRA_COMPONENT = "component";
++
++    @Override
++    protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        String name = getIntent().getStringExtra(EXTRA_COMPONENT);
++        ComponentName component = name == null ? null : ComponentName.unflattenFromString(name);
++        if (component != null) {
++            Uri uri = Uri.parse("content://" + VisibilityProvider.AUTHORITY + "/" + component.getPackageName());
++            Intent game = new Intent(Intent.ACTION_MAIN)
++                .setComponent(component)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
++            game.setClipData(ClipData.newRawUri("GlassTheater", uri));
++            try {
++                startActivity(game);
++            } catch (RuntimeException ignored) {
++                // 目标未安装或不可启动:静默返回,由调用方(壳 app launcher 页)提示。
++            }
++        }
++        finish();
++    }
++}
+diff --git a/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/RuntimeBroker.java b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/RuntimeBroker.java
+new file mode 100644
+index 0000000..80bc1fc
+--- /dev/null
++++ b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/RuntimeBroker.java
+@@ -0,0 +1,77 @@
++package org.glasstheater.monado;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.content.pm.ApplicationInfo;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++
++import java.io.File;
++import java.util.List;
++
++/**
++ * GlassTheater Runtime — Khronos OpenXR 系统级 runtime broker。
++ *
++ * 改编自 PhoneXR:apk_work/monado_study/phonexr/openxr-runtime/broker/org/freedesktop/monado/phonexr/RuntimeBroker.java
++ * (docs/10 §2.4 实证的三层发现机制第 1 层)。协议不变:
++ *   查询路径 openxr/{major}/abi/{abi}/runtimes/active/0      → 返回激活 runtime
++ *   查询路径 openxr/{major}/abi/{abi}/runtimes/{pkg}/functions → 返回空表(无按名调用函数)
++ * authority 必须保持 org.khronos.openxr.system_runtime_broker(Khronos loader 硬编码)。
++ * 只有 Java 包名从 phonexr 改为 glasstheater;回包里的包名/库路径取自本应用自身。
++ */
++public final class RuntimeBroker extends ContentProvider {
++    private static final String LIBRARY = "libopenxr_monado.so";
++
++    @Override
++    public boolean onCreate() {
++        return true;
++    }
++
++    @Override
++    public Cursor query(Uri uri, String[] projection, String selection, String[] arguments, String order) {
++        List<String> path = uri.getPathSegments();
++        if (path.size() < 6 || !"openxr".equals(path.get(0)) || !"runtimes".equals(path.get(4))) return null;
++        String abi = path.get(3);
++        if (path.size() >= 7 && "functions".equals(path.get(6))) {
++            return new MatrixCursor(new String[]{"function_name", "symbol_name"});
++        }
++        if (!"active".equals(path.get(5))) return null;
++        String libraries = libraryDir(abi);
++        MatrixCursor cursor = new MatrixCursor(new String[]{"package_name", "native_lib_dir", "so_filename", "has_functions"});
++        if (libraries != null) cursor.addRow(new Object[]{getContext().getPackageName(), libraries, LIBRARY, 0});
++        return cursor;
++    }
++
++    /** 本 runtime 在调用方 ABI 下的 native 库目录(32 位游戏需要 32 位库)。 */
++    private String libraryDir(String abi) {
++        ApplicationInfo info = getContext().getApplicationInfo();
++        File primary = new File(info.nativeLibraryDir);
++        // Khronos loader 对 32 位 ARM 的叫法因版本而异:"armeabi-v7a" 或 "armeabi-v7l"。
++        String folder = abi.startsWith("arm64") ? "arm64" : abi.startsWith("armeabi") ? "arm" : null;
++        if (folder == null) return null;
++        if (folder.equals(primary.getName()) && new File(primary, LIBRARY).exists()) return primary.getPath();
++        File other = new File(primary.getParentFile(), folder);
++        return new File(other, LIBRARY).exists() ? other.getPath() : null;
++    }
++
++    @Override
++    public String getType(Uri uri) {
++        return null;
++    }
++
++    @Override
++    public Uri insert(Uri uri, ContentValues values) {
++        return null;
++    }
++
++    @Override
++    public int delete(Uri uri, String selection, String[] arguments) {
++        return 0;
++    }
++
++    @Override
++    public int update(Uri uri, ContentValues values, String selection, String[] arguments) {
++        return 0;
++    }
++}
+diff --git a/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/VisibilityProvider.java b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/VisibilityProvider.java
+new file mode 100644
+index 0000000..3a10f0c
+--- /dev/null
++++ b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/VisibilityProvider.java
+@@ -0,0 +1,23 @@
++package org.glasstheater.monado;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.net.Uri;
++
++/**
++ * 空 provider,其 URI 被 {@link GameLauncher} grant 给第三方应用;
++ * 应用持有 grant 即对本 runtime 可见(docs/10 §2.4 机制)。不导出,必须显式 grant 才能用。
++ *
++ * 改编自 PhoneXR VisibilityProvider;authority 相应 glasstheater 化。
++ */
++public final class VisibilityProvider extends ContentProvider {
++    public static final String AUTHORITY = "org.glasstheater.monado.visibility";
++
++    @Override public boolean onCreate() { return true; }
++    @Override public Cursor query(Uri uri, String[] projection, String selection, String[] arguments, String order) { return null; }
++    @Override public String getType(Uri uri) { return null; }
++    @Override public Uri insert(Uri uri, ContentValues values) { return null; }
++    @Override public int delete(Uri uri, String selection, String[] arguments) { return 0; }
++    @Override public int update(Uri uri, ContentValues values, String selection, String[] arguments) { return 0; }
++}
