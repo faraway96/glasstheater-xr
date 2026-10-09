@@ -77,7 +77,7 @@ jobs:
             "build-tools;${BUILD_TOOLS}"
 
       - name: Eigen 预取(apt 命中 build.gradle 默认路径 /usr/share/eigen3/cmake)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libeigen3-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libeigen3-dev glslang-tools
 
       - name: 缓存 gradle(wrapper/依赖/原生构建中间物)
         uses: actions/cache@v4
