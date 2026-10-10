@@ -111,6 +111,19 @@ jobs:
           git -C monado apply ../xr/patch/monado-glasstheater-p1a.patch
           grep -n "glasstheater" monado/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
 
+      - name: 应用 GlassTheater P2 patch(cv10 UDP 桥 HMD + prober 注册 + 包名对齐)
+        run: |
+          git -C monado apply --check ../xr/patch/monado-glasstheater-p2.patch
+          git -C monado apply ../xr/patch/monado-glasstheater-p2.patch
+          # XR-P2 断言①: applicationId 统一为 com.vrglass.glasstheater.xr(DES-07 评审意见①)
+          grep -n "applicationId 'com.vrglass.glasstheater.xr'" monado/src/xrt/targets/openxr_android/build.gradle
+          grep -c "applicationIdSuffix ''" monado/src/xrt/targets/openxr_android/build.gradle
+          # XR-P2 断言②: cv10 驱动入构建 + Khronos broker authority 常量不动
+          grep -n "cv10_hmd.c" monado/src/xrt/drivers/CMakeLists.txt
+          grep -n "org.khronos.openxr.system_runtime_broker" monado/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+          # XR-P2 断言③: 壳 signature 权限已声明(runtime 重签后可投递事件广播)
+          grep -n "com.vrglass.glasstheater.permission.XR_BRIDGE" monado/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
         run: |
