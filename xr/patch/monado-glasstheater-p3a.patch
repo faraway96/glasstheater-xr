@@ -33,15 +33,13 @@ index 834e42d..d6372b9 100644
  	    0);                                                   // preferred_display_mode_id
  
 diff --git a/src/xrt/auxiliary/android/android_custom_surface.h b/src/xrt/auxiliary/android/android_custom_surface.h
-index 7874b96..b9ed9ec 100644
+index 7874b96..b9aae38 100644
 --- a/src/xrt/auxiliary/android/android_custom_surface.h
 +++ b/src/xrt/auxiliary/android/android_custom_surface.h
-@@ -69,8 +69,29 @@ struct android_custom_surface;
+@@ -69,6 +69,18 @@ struct android_custom_surface;
   *
   * @public @memberof android_custom_surface
   */
--struct android_custom_surface *
--android_custom_surface_async_start(struct _JavaVM *vm,
 +/*!
 + * Find the GlassTheater CV10 external display via DisplayManager dynamic
 + * enumeration (GlassTheater P3 A1: displayId drifts — 9 -> 10 observed — so it
@@ -54,20 +52,9 @@ index 7874b96..b9ed9ec 100644
 +int32_t
 +android_custom_surface_find_cv10_display(struct _JavaVM *vm, void *context);
 +
-+/*!
-+ * Start adding a custom surface to a window.
-+ *
-+ * This is an asynchronous operation, so this creates an opaque pointer for you
-+ * to check on the results and maintain a reference to the result.
-+ *
-+ * Uses org.freedesktop.monado.auxiliary.MonadoView
-+ *
-+ * @param vm Java VM pointer
-+ * @param context An android.content.Context jobject, cast to `void *`.
-+ * @param display_id ID of the display that the surface is attached to.
+ struct android_custom_surface *
+ android_custom_surface_async_start(struct _JavaVM *vm,
                                     void *context,
-                                    int32_t display_id,
-                                    const char *surface_title,
 diff --git a/src/xrt/auxiliary/android/android_custom_surface.cpp b/src/xrt/auxiliary/android/android_custom_surface.cpp
 index a881dae..c0eddb5 100644
 --- a/src/xrt/auxiliary/android/android_custom_surface.cpp
