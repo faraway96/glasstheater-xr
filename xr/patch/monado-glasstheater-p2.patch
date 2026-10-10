@@ -1,0 +1,496 @@
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index a082521..ea59a1a 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -513,6 +513,7 @@ if(XRT_BUILD_DRIVER_ANDROID)
+ 	add_library(
+ 		drv_android STATIC android/android_prober.c android/android_prober.h
+ 				   android/android_sensors.c android/android_sensors.h
++				   android/cv10_hmd.c android/cv10_hmd.h
+ 		)
+ 	target_link_libraries(
+ 		drv_android
+diff --git a/src/xrt/drivers/android/android_prober.c b/src/xrt/drivers/android/android_prober.c
+index 7b647b6..12e6b70 100644
+--- a/src/xrt/drivers/android/android_prober.c
++++ b/src/xrt/drivers/android/android_prober.c
+@@ -19,6 +19,7 @@
+ 
+ #include "android_prober.h"
+ #include "android_sensors.h"
++#include "cv10_hmd.h"
+ 
+ 
+ 
+@@ -69,6 +70,14 @@ android_prober_autoprobe(struct xrt_auto_prober *xap,
+                          struct xrt_prober *xp,
+                          struct xrt_device **out_xdevs)
+ {
++	// GlassTheater XR-P2 (DES-07 §4/§5): prefer the CV10 UDP-bridge HMD when its
++	// port (127.0.0.1:42430) can be bound; fall back to phone sensors otherwise
++	// (in-process flavor / shell-not-running => P1 behavior unchanged).
++	struct xrt_device *cv10 = cv10_hmd_create();
++	if (cv10 != NULL) {
++		out_xdevs[0] = cv10;
++		return 1;
++	}
+ 	struct android_device *dd = android_device_create();
+ 	out_xdevs[0] = &dd->base;
+ 	return 1;
+diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
+new file mode 100644
+index 0000000..514d092
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_hmd.c
+@@ -0,0 +1,342 @@
++// Copyright 2026, GlassTheater project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  GlassTheater CV10 UDP bridge HMD driver.
++ * @ingroup drv_cv10
++ *
++ * DES-07 §4/§5 (XR-P2 批): shell app 把壳侧已解算+已外推的显示四元数经
++ * 127.0.0.1:42430 单向喂入(头帧 'I', 32B, LE)。本驱动只做:
++ *   1. UDP 收帧 + 逐字节校验(magic='I', ver=1, 协议版本握手字节级把关);
++ *   2. 姿态直通(保留最近两帧样本);
++ *   3. 按 tMs 做 1 帧内插(nlerp, 不外推出最后样本之后);
++ *   4. 桥静默 ≥500ms → tracking lost(OpenXR 语义层降级), 禁止崩溃/退出(§4.4 红线)。
++ * runtime 零融合(壳侧 Mahony+mag 承载解算, §4.4 定案)。
++ */
++
++#include "cv10_hmd.h"
++
++#include "util/u_debug.h"
++#include "util/u_device.h"
++#include "util/u_distortion.h"
++#include "util/u_time.h"
++#include "util/u_distortion_mesh.h"
++#include "util/u_var.h"
++
++#include "os/os_threading.h"
++#include "os/os_time.h"
++
++#include <math.h>
++#include <netinet/in.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <arpa/inet.h>
++#include <errno.h>
++
++DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
++
++//! Bridge silence above this => tracking lost (DES-07 §4.4: 头 500ms).
++#define CV10_LOST_TIMEOUT_MS 500
++
++//! Socket receive timeout so the thread can observe stop requests.
++#define CV10_RECV_TIMEOUT_MS 100
++
++/*!
++ * A single received head pose sample.
++ */
++struct cv10_sample
++{
++	uint32_t t_ms;     //!< shell uptimeMillis at capture
++	struct xrt_quat quat;
++};
++
++/*!
++ * @implements xrt_device
++ */
++struct cv10_hmd
++{
++	struct xrt_device base;
++	struct os_thread_helper oth;
++	struct os_mutex lock;
++
++	//! UDP socket (bound 127.0.0.1:42430), owned by the receive thread.
++	int sock;
++
++	//! Two most recent samples: [0] older, [1] newer.
++	struct cv10_sample samples[2];
++	bool have_two;
++
++	//! Last received frame time (ms, shell clock) for lost detection.
++	uint32_t last_ms;
++	uint32_t seq;
++	uint32_t frames;
++	uint32_t dropped;
++
++	enum u_logging_level log_level;
++};
++
++static inline struct cv10_hmd *
++cv10_hmd(struct xrt_device *xdev)
++{
++	return (struct cv10_hmd *)xdev;
++}
++
++//! @private @memberof cv10_hmd
++static void
++cv10_hmd_destroy(struct xrt_device *xdev)
++{
++	struct cv10_hmd *d = cv10_hmd(xdev);
++
++	os_thread_helper_destroy(&d->oth);
++	os_mutex_destroy(&d->lock);
++	if (d->sock >= 0) {
++		close(d->sock);
++		d->sock = -1;
++	}
++	u_var_remove_root(d);
++	free(d);
++}
++
++/*!
++ * nlerp between a and b by t in [0,1]; shortest path (negate b when dot<0).
++ * Accuracy is ample for one-frame interpolation and cheaper than slerp.
++ */
++static struct xrt_quat
++cv10_quat_nlerp(const struct xrt_quat *a, const struct xrt_quat *b, float t)
++{
++	float dot = a->x * b->x + a->y * b->y + a->z * b->z + a->w * b->w;
++	float s = dot < 0.0f ? -1.0f : 1.0f;
++	struct xrt_quat r = {.x = a->x + t * (s * b->x - a->x),
++	                     .y = a->y + t * (s * b->y - a->y),
++	                     .z = a->z + t * (s * b->z - a->z),
++	                     .w = a->w + t * (s * b->w - a->w)};
++	float len = sqrtf(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
++	if (len > 1e-6f) {
++		r.x /= len;
++		r.y /= len;
++		r.z /= len;
++		r.w /= len;
++	} else {
++		*r = *a;
++	}
++	return r;
++}
++
++//! Little-endian readers for the fixed 32-byte 'I' frame (DES-07 §4.3).
++static inline uint16_t
++cv10_le16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] | (p[1] << 8));
++}
++
++static inline uint32_t
++cv10_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline float
++cv10_lef32(const uint8_t *p)
++{
++	uint32_t u = cv10_le32(p);
++	float f;
++	memcpy(&f, &u, sizeof(f));
++	return f;
++}
++
++static xrt_result_t
++cv10_hmd_get_tracked_pose(struct xrt_device *xdev,
++                          enum xrt_input_name name,
++                          int64_t at_timestamp_ns,
++                          struct xrt_space_relation *out_relation)
++{
++	struct cv10_hmd *d = cv10_hmd(xdev);
++
++	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++
++	os_mutex_lock(&d->lock);
++
++	uint32_t now_ms = (uint32_t)(os_monotonic_get_ns() / 1000000ll);
++	bool fresh = d->frames > 0 && (now_ms - d->last_ms) < CV10_LOST_TIMEOUT_MS;
++
++	if (fresh) {
++		// 1-frame interpolation by tMs (DES-07 §4.4): requested time clamped
++		// between the two most recent samples; no extrapolation past the last.
++		struct xrt_quat q = d->samples[1].quat;
++		if (d->have_two) {
++			uint32_t t0 = d->samples[0].t_ms;
++			uint32_t t1 = d->samples[1].t_ms;
++			uint32_t at = (uint32_t)(at_timestamp_ns / 1000000ll);
++			if (t1 > t0) {
++				uint32_t span = t1 - t0;
++				uint32_t off = at > t1 ? span : (at > t0 ? at - t0 : 0);
++				float t = (float)off / (float)span;
++				q = cv10_quat_nlerp(&d->samples[0].quat, &d->samples[1].quat, t);
++			}
++		}
++		rel.pose.orientation = q;
++		rel.relation_flags =
++		    (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
++		                                    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
++		                                    XRT_SPACE_RELATION_POSITION_VALID_BIT);
++	} else {
++		// Bridge silent: OpenXR semantic degradation only — no crash, no exit
++		// (docs/10:242 hard constraint, restated DES-07 §4.4).
++		rel.relation_flags = (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
++		                                                     XRT_SPACE_RELATION_POSITION_VALID_BIT);
++		if (d->frames > 0) {
++			CV10_DEBUG(d, "bridge silent >%ums, reporting tracking lost", CV10_LOST_TIMEOUT_MS);
++			d->frames = 0; // report lost once until frames arrive again
++		}
++	}
++
++	os_mutex_unlock(&d->lock);
++
++	*out_relation = rel;
++	return XRT_SUCCESS;
++}
++
++/*!
++ * Receive loop: parse fixed 32-byte 'I' frames into the sample ring.
++ * Any framing/magic/version mismatch => frame dropped and counted
++ * (byte-level protocol version handshake, DES-07 §4.3).
++ */
++static void *
++cv10_hmd_run_thread(void *ptr)
++{
++	struct cv10_hmd *d = (struct cv10_hmd *)ptr;
++	uint8_t buf[32];
++
++	struct timeval tv;
++	tv.tv_sec = 0;
++	tv.tv_usec = CV10_RECV_TIMEOUT_MS * 1000;
++	setsockopt(d->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++	while (os_thread_helper_is_running(&d->oth)) {
++		ssize_t n = recv(d->sock, buf, sizeof(buf), 0);
++		if (n < (ssize_t)sizeof(buf)) {
++			continue; // timeout or short/oversized datagram
++		}
++		if (buf[0] != 'I' || buf[1] != 1) {
++			os_mutex_lock(&d->lock);
++			d->dropped++;
++			os_mutex_unlock(&d->lock);
++			continue;
++		}
++
++		struct cv10_sample s;
++		s.t_ms = cv10_le32(&buf[8]);
++		s.quat.x = cv10_lef32(&buf[12]);
++		s.quat.y = cv10_lef32(&buf[16]);
++		s.quat.z = cv10_lef32(&buf[20]);
++		s.quat.w = cv10_lef32(&buf[24]);
++
++		os_mutex_lock(&d->lock);
++		if (d->frames > 0) {
++			d->samples[0] = d->samples[1];
++			d->have_two = true;
++		}
++		d->samples[1] = s;
++		d->last_ms = s.t_ms;
++		d->seq = cv10_le32(&buf[4]);
++		d->frames++;
++		os_mutex_unlock(&d->lock);
++	}
++	return NULL;
++}
++
++struct xrt_device *
++cv10_hmd_create(void)
++{
++	enum u_device_alloc_flags flags =
++	    (enum u_device_alloc_flags)(U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE);
++	struct cv10_hmd *d = U_DEVICE_ALLOCATE(struct cv10_hmd, flags, 1, 0);
++
++	d->base.name = XRT_DEVICE_GENERIC_HMD;
++	u_device_populate_function_pointers(&d->base, cv10_hmd_get_tracked_pose, cv10_hmd_destroy);
++	d->base.get_view_poses = u_device_get_view_poses;
++	d->base.get_visibility_mask = u_device_get_visibility_mask;
++	d->base.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
++	d->base.device_type = XRT_DEVICE_TYPE_HMD;
++	snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "GlassTheater CV10");
++	snprintf(d->base.serial, XRT_DEVICE_NAME_LEN, "GlassTheater CV10 UDP");
++
++	d->log_level = debug_get_log_option_cv10_log();
++	d->sock = -1;
++
++	if (os_mutex_init(&d->lock) != 0) {
++		U_LOG_E("cv10: mutex init failed");
++		cv10_hmd_destroy(&d->base);
++		return NULL;
++	}
++
++	// Phone-screen preview metrics (P2 display path unchanged from P1; CV10
++	// panel geometry lands with P3 display handoff).
++	const uint32_t w_pixels = 2340;
++	const uint32_t h_pixels = 1080;
++	const float angle = 45.0f * (float)M_PI / 180.0f;
++	const float w_meters = 0.068f;
++	const float h_meters = 0.144f;
++
++	d->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / 90.0f); // CV10 90Hz 定案(P1B §11)
++
++	const struct u_cardboard_distortion_arguments args = {
++	    .distortion_k = {0.441f, 0.156f, 0.f, 0.f, 0.f},
++	    .screen =
++	        {
++	            .w_pixels = w_pixels,
++	            .h_pixels = h_pixels,
++	            .w_meters = w_meters,
++	            .h_meters = h_meters,
++	        },
++	    .inter_lens_distance_meters = 0.06f,
++	    .screen_to_lens_distance_meters = 0.042f,
++	    .tray_to_lens_distance_meters = 0.035f,
++	    .fov =
++	        {
++	            .angle_left = -angle,
++	            .angle_right = angle,
++	            .angle_up = angle,
++	            .angle_down = -angle,
++	        },
++	    .vertical_alignment = U_CARDBOARD_VERTICAL_ALIGNMENT_BOTTOM,
++	};
++
++	u_distortion_cardboard_calculate(&args, d->base.hmd, &d->cardboard);
++	u_distortion_mesh_fill_in_compute(&d->base);
++
++	struct sockaddr_in addr;
++	memset(&addr, 0, sizeof(addr));
++	addr.sin_family = AF_INET;
++	addr.sin_port = htons(42430);
++	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++
++	d->sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (d->sock < 0 || bind(d->sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
++		U_LOG_E("cv10: bind 127.0.0.1:42430 failed (errno=%d); letting caller fall back", errno);
++		cv10_hmd_destroy(&d->base);
++		return NULL;
++	}
++
++	d->base.supported.orientation_tracking = true;
++	d->base.supported.position_tracking = false;
++
++	os_thread_helper_init(&d->oth);
++	int ret = os_thread_helper_start(&d->oth, cv10_hmd_run_thread, d);
++	if (ret != 0) {
++		U_LOG_E("cv10: thread start failed");
++		cv10_hmd_destroy(&d->base);
++		return NULL;
++	}
++
++	u_var_add_root(d, "GlassTheater CV10", true);
++	u_var_add_log_level(d, &d->log_level, "log_level");
++	u_var_add_ro_u32(d, &d->frames, "frames");
++	u_var_add_ro_u32(d, &d->dropped, "dropped");
++	u_var_add_ro_u32(d, &d->seq, "seq");
++
++	CV10_INFO(d, "created; listening 127.0.0.1:42430 (head 'I' ver=1, 32B)");
++
++	return &d->base;
++}
+diff --git a/src/xrt/drivers/android/cv10_hmd.h b/src/xrt/drivers/android/cv10_hmd.h
+new file mode 100644
+index 0000000..f6f3838
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_hmd.h
+@@ -0,0 +1,57 @@
++// Copyright 2026, GlassTheater project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Interface to GlassTheater CV10 UDP bridge HMD driver.
++ * @ingroup drv_cv10
++ */
++
++#pragma once
++
++#include "xrt/xrt_device.h"
++
++#include "util/u_distortion.h"
++#include "util/u_logging.h"
++
++#include "os/os_threading.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ *
++ * Printing functions.
++ *
++ */
++
++#define CV10_TRACE(d, ...) U_LOG_XDEV_IFL_T(&d->base, d->log_level, __VA_ARGS__)
++#define CV10_DEBUG(d, ...) U_LOG_XDEV_IFL_D(&d->base, d->log_level, __VA_ARGS__)
++#define CV10_INFO(d, ...) U_LOG_XDEV_IFL_I(&d->base, d->log_level, __VA_ARGS__)
++#define CV10_WARN(d, ...) U_LOG_XDEV_IFL_W(&d->base, d->log_level, __VA_ARGS__)
++#define CV10_ERROR(d, ...) U_LOG_XDEV_IFL_E(&d->base, d->log_level, __VA_ARGS__)
++
++/*!
++ * @defgroup drv_cv10 CV10 UDP bridge driver
++ * @ingroup drv
++ *
++ * @brief HMD device fed by the GlassTheater shell app over localhost UDP
++ * (DES-07 §4/§5: head frame 'I', 32 bytes, 127.0.0.1:42430, strictly
++ * one-way shell -> runtime). The shell sends already-solved + extrapolated
++ * display quaternions; this driver is a verbatim pipe with at most one-frame
++ * interpolation by tMs. Zero fusion here by design (DES-07 §4.4).
++ */
++
++/*!
++ * Create the CV10 HMD device. Binds 127.0.0.1:42430; returns NULL if the
++ * port cannot be bound (caller then falls back to another driver, e.g. the
++ * in-process phone-sensor device).
++ *
++ * @ingroup drv_cv10
++ */
++struct xrt_device *
++cv10_hmd_create(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/targets/openxr_android/build.gradle b/src/xrt/targets/openxr_android/build.gradle
+index 6cad2e1..dab2134 100644
+--- a/src/xrt/targets/openxr_android/build.gradle
++++ b/src/xrt/targets/openxr_android/build.gradle
+@@ -178,7 +178,7 @@ android {
+     ndkVersion "${ndk_version}"
+ 
+     defaultConfig {
+-        applicationId 'org.freedesktop.monado.openxr_runtime'
++        applicationId 'com.vrglass.glasstheater.xr'
+         minSdkVersion project.sharedMinSdk
+         targetSdkVersion project.sharedTargetSdk
+ 
+@@ -236,7 +236,7 @@ android {
+     // Base configuration closures for flavor reuse
+     def inProcessBaseConfig = { flavor, appName ->
+         flavor.dimension 'deployment'
+-        flavor.applicationIdSuffix '.in_process'
++        flavor.applicationIdSuffix ''
+         flavor.externalNativeBuild.cmake.arguments += "-DXRT_FEATURE_SERVICE=OFF"
+         flavor.externalNativeBuild.cmake.targets "openxr_monado"
+         flavor.buildConfigField "boolean", "inProcess", "true"
+@@ -245,7 +245,7 @@ android {
+ 
+     def outOfProcessBaseConfig = { flavor, appName ->
+         flavor.dimension 'deployment'
+-        flavor.applicationIdSuffix '.out_of_process'
++        flavor.applicationIdSuffix ''
+         flavor.externalNativeBuild.cmake.arguments += "-DXRT_FEATURE_SERVICE=ON"
+         flavor.externalNativeBuild.cmake.targets "openxr_monado", "monado-service"
+         flavor.buildConfigField "boolean", "inProcess", "false"
+diff --git a/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml b/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+index fecd235..cef2713 100644
+--- a/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
++++ b/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+@@ -48,6 +48,10 @@
+          Same as PhoneXR build_runtime_apk.py add_broker() — see docs/10 §2.4. -->
+     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+ 
++    <!-- GlassTheater XR-P2 (DES-07 §2.3): shell's signature-protected event receiver.
++         Requires the runtime APK to be re-signed with the shell keystore (PM decision). -->
++    <uses-permission android:name="com.vrglass.glasstheater.permission.XR_BRIDGE" />
++
+     <application
+         android:name="org.freedesktop.monado.openxr_runtime.MonadoOpenXrApplication"
+         android:allowBackup="true"
