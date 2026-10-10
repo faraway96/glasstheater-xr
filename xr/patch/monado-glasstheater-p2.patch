@@ -42,7 +42,7 @@ new file mode 100644
 index 0000000..2385a0a
 --- /dev/null
 +++ b/src/xrt/drivers/android/cv10_hmd.c
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,367 @@
 +// Copyright 2026, GlassTheater project.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
@@ -128,6 +128,23 @@ index 0000000..2385a0a
 +cv10_hmd(struct xrt_device *xdev)
 +{
 +	return (struct cv10_hmd *)xdev;
++}
++
++//! @private @memberof cv10_hmd
++/*!
++ * Cardboard V1 distortion for one view: bridges the xrt_device view-based
++ * signature to u_compute_distortion_cardboard (android_sensors.c precedent).
++ */
++static xrt_result_t
++cv10_hmd_compute_distortion(struct xrt_device *xdev,
++                            uint32_t view,
++                            float u,
++                            float v,
++                            struct xrt_uv_triplet *result)
++{
++	struct cv10_hmd *d = cv10_hmd(xdev);
++	u_compute_distortion_cardboard(&d->cardboard.values[view], u, v, result);
++	return XRT_SUCCESS;
 +}
 +
 +//! @private @memberof cv10_hmd
@@ -348,6 +365,15 @@ index 0000000..2385a0a
 +	};
 +
 +	u_distortion_cardboard_calculate(&args, d->base.hmd, &d->cardboard);
++
++	// XR-P2ITER4 fix: populate a real compute_distortion. Without it,
++	// u_device_populate_function_pointers leaves u_device_ni_compute_distortion
++	// in place, u_distortion_mesh_fill_in_compute bails on
++	// XRT_ERROR_NOT_IMPLEMENTED, no distortion model is advertised, and
++	// compositor_check_and_prepare_xdev rejects the xdev ("didn't have none
++	// nor compute distortion"), killing the service (XR-P2ITER4 run#13).
++	// Cardboard V1 per-view values, android-driver convention.
++	d->base.compute_distortion = cv10_hmd_compute_distortion;
 +	u_distortion_mesh_fill_in_compute(&d->base);
 +
 +	struct sockaddr_in addr;
