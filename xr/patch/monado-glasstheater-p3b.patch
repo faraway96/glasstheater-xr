@@ -1,0 +1,29 @@
+diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
+index b60db83..e18c600 100644
+--- a/src/xrt/drivers/android/cv10_hmd.c
++++ b/src/xrt/drivers/android/cv10_hmd.c
+@@ -287,13 +287,17 @@ cv10_hmd_create(void)
+ 		return NULL;
+ 	}
+ 
+-	// Phone-screen preview metrics (P2 display path unchanged from P1; CV10
+-	// panel geometry lands with P3 display handoff).
+-	const uint32_t w_pixels = 2340;
+-	const uint32_t h_pixels = 1080;
+-	const float angle = 45.0f * (float)M_PI / 180.0f;
+-	const float w_meters = 0.068f;
+-	const float h_meters = 0.144f;
++	// GlassTheater P3 (A2, DES-07 §6 P3 / DES-VR01 §2.2): CV10 measured panel —
++	// 3200x1600 SBS (1600x1600 per eye), 90Hz nominal (P1B §11, set below).
++	// FOV: single-eye ~55 deg (public spec 50-60 deg, starting value, tunable);
++	// square per-eye panel => symmetric +/-27.5 deg horizontal and vertical.
++	// Panel meters: 2.1" per-eye diagonal, square => 37.7 mm side => 75.4x37.7 mm.
++	// Distortion stays cardboard V1 (ITER4): P3 is about the pathway, not quality.
++	const uint32_t w_pixels = 3200;
++	const uint32_t h_pixels = 1600;
++	const float angle = 27.5f * (float)M_PI / 180.0f;
++	const float w_meters = 0.0754f;
++	const float h_meters = 0.0377f;
+ 
+ 	d->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / 90.0f); // CV10 90Hz 定案(P1B §11)
+ 
