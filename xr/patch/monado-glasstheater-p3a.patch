@@ -1,0 +1,250 @@
+diff --git a/src/xrt/compositor/main/comp_window_android.c b/src/xrt/compositor/main/comp_window_android.c
+index 834e42d..d6372b9 100644
+--- a/src/xrt/compositor/main/comp_window_android.c
++++ b/src/xrt/compositor/main/comp_window_android.c
+@@ -88,11 +88,27 @@ comp_window_android_update_window_title(struct comp_target *ct, const char *titl
+ static struct ANativeWindow *
+ _create_android_window(struct comp_window_android *cwa)
+ {
+-	// 0 means default display
++	// GlassTheater P3 (A1, DES-07 §3.1 ③): hand the compositor window over to
++	// the CV10 external display (TRUSTED+PRESENTATION 3200x1600). The display
++	// id drifts (9 -> 10 observed on the target device) so it is resolved
++	// dynamically via DisplayManager each session — never hardcoded.
++	// Fallback: when no CV10 display is enumerated, keep display 0 (the phone
++	// screen acts as a no-glasses stand-in), i.e. a code-path level rollback.
++	int32_t display_id = 0;
++	int32_t cv10_display_id = android_custom_surface_find_cv10_display(
++	    android_globals_get_vm(), android_globals_get_context());
++	if (cv10_display_id >= 0) {
++		display_id = cv10_display_id;
++		COMP_INFO(cwa->base.base.c, "CV10 display found: handing compositor window over to display %d",
++		          display_id);
++	} else {
++		COMP_WARN(cwa->base.base.c,
++		          "CV10 display not found: falling back to default display 0 (no-glasses stand-in)");
++	}
+ 	cwa->custom_surface = android_custom_surface_async_start( //
+ 	    android_globals_get_vm(),                             // vm
+ 	    android_globals_get_context(),                        // context
+-	    0,                                                    // display_id
++	    display_id,                                           // display_id (dynamic, CV10 first)
+ 	    WINDOW_TITLE,                                         // title in dumpsys
+ 	    0);                                                   // preferred_display_mode_id
+ 
+diff --git a/src/xrt/auxiliary/android/android_custom_surface.h b/src/xrt/auxiliary/android/android_custom_surface.h
+index 7874b96..b9ed9ec 100644
+--- a/src/xrt/auxiliary/android/android_custom_surface.h
++++ b/src/xrt/auxiliary/android/android_custom_surface.h
+@@ -69,8 +69,29 @@ struct android_custom_surface;
+  *
+  * @public @memberof android_custom_surface
+  */
+-struct android_custom_surface *
+-android_custom_surface_async_start(struct _JavaVM *vm,
++/*!
++ * Find the GlassTheater CV10 external display via DisplayManager dynamic
++ * enumeration (GlassTheater P3 A1: displayId drifts — 9 -> 10 observed — so it
++ * is never hardcoded; a DisplayListener on the Java side keeps the enumeration
++ * fresh). Returns the display id, or -1 when no CV10 display is present
++ * (caller falls back to the default display).
++ *
++ * @public @memberof android_custom_surface
++ */
++int32_t
++android_custom_surface_find_cv10_display(struct _JavaVM *vm, void *context);
++
++/*!
++ * Start adding a custom surface to a window.
++ *
++ * This is an asynchronous operation, so this creates an opaque pointer for you
++ * to check on the results and maintain a reference to the result.
++ *
++ * Uses org.freedesktop.monado.auxiliary.MonadoView
++ *
++ * @param vm Java VM pointer
++ * @param context An android.content.Context jobject, cast to `void *`.
++ * @param display_id ID of the display that the surface is attached to.
+                                    void *context,
+                                    int32_t display_id,
+                                    const char *surface_title,
+diff --git a/src/xrt/auxiliary/android/android_custom_surface.cpp b/src/xrt/auxiliary/android/android_custom_surface.cpp
+index a881dae..c0eddb5 100644
+--- a/src/xrt/auxiliary/android/android_custom_surface.cpp
++++ b/src/xrt/auxiliary/android/android_custom_surface.cpp
+@@ -153,6 +153,29 @@ android_custom_surface_async_start(
+ 	}
+ }
+ 
++int32_t
++android_custom_surface_find_cv10_display(struct _JavaVM *vm, void *context)
++{
++	jni::init(vm);
++
++	try {
++		auto clazz = loadClassFromRuntimeApk((jobject)context, MonadoView::getFullyQualifiedTypeName());
++		if (clazz.isNull()) {
++			U_LOG_E("Could not load class '%s' from package '%s'", MonadoView::getFullyQualifiedTypeName(),
++			        XRT_ANDROID_PACKAGE);
++			return -1;
++		}
++
++		// Teach the wrapper our class before we start to use it.
++		MonadoView::staticInitClass((jclass)clazz.object().getHandle());
++
++		return MonadoView::findCv10DisplayId(Context((jobject)context));
++	} catch (std::exception const &e) {
++		U_LOG_E("Could not find CV10 display: %s", e.what());
++		return -1;
++	}
++}
++
+ void
+ android_custom_surface_destroy(struct android_custom_surface **ptr_custom_surface)
+ {
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
+index 03b7b64..81b89ef 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
+@@ -107,6 +107,20 @@ namespace org::freedesktop::monado::auxiliary {
+ 		static float
+ 		getDisplayRefreshRate(android::content::Context const &context);
+ 
++		/*!
++		 * Wrapper for the findCv10DisplayId static method
++		 * (GlassTheater P3 A1: DisplayManager dynamic enumeration of the CV10
++		 * external display; displayId drifts, never hardcode. -1 when absent.)
++		 *
++		 * Java prototype:
++		 * `public static int findCv10DisplayId(android.content.Context);`
++		 *
++		 * JNI signature: (Landroid/content/Context;)I
++		 *
++		 */
++		static int32_t
++		findCv10DisplayId(android::content::Context const &context);
++
+ 		/*!
+ 		 * Wrapper for the getDisplayModeIdWidth static method
+ 		 *
+@@ -210,6 +224,7 @@ namespace org::freedesktop::monado::auxiliary {
+ 			jni::method_t waitGetSurfaceHolder;
+ 			jni::method_t getDisplayModeIdWidth;
+ 			jni::method_t getDisplayModeIdHeight;
++			jni::method_t findCv10DisplayId;
+ 
+ 			/*!
+ 			 * Singleton accessor
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
+index fcfc0fa..7c72811 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
+@@ -64,6 +64,12 @@ namespace org::freedesktop::monado::auxiliary {
+ 		                                          displayId, displayModeId);
+ 	}
+ 
++	inline int32_t
++	MonadoView::findCv10DisplayId(const android::content::Context &context)
++	{
++		return Meta::data().clazz().call<int32_t>(Meta::data().findCv10DisplayId, context.object());
++	}
++
+ 	inline std::vector<float>
+ 	MonadoView::getSupportedRefreshRates(android::content::Context const &context)
+ 	{
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
+index e361e91..009b7a3 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
+@@ -32,7 +32,8 @@ namespace org::freedesktop::monado::auxiliary {
+ 	      getDisplayModeIdWidth(
+ 	          classRef().getStaticMethod("getDisplayModeIdWidth", "(Landroid/content/Context;II)I")),
+ 	      getDisplayModeIdHeight(
+-	          classRef().getStaticMethod("getDisplayModeIdHeight", "(Landroid/content/Context;II)I"))
++	          classRef().getStaticMethod("getDisplayModeIdHeight", "(Landroid/content/Context;II)I")),
++	      findCv10DisplayId(classRef().getStaticMethod("findCv10DisplayId", "(Landroid/content/Context;)I"))
+ 	{}
+ 
+ 	ActivityLifecycleListener::Meta::Meta(jni::jclass clazz)
+diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
+index 45498e7..80eff41 100644
+--- a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
++++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
+@@ -133,6 +135,77 @@ public class MonadoView extends SurfaceView
+                 });
+     }
+ 
++    // ---- GlassTheater P3 (A1, DES-07 §3.1 ③): CV10 external display dynamic
++    // enumeration. The CV10 shows up as a TRUSTED+PRESENTATION 3200x1600 display
++    // whose displayId drifts across hotplugs (9 -> 10 observed) — it is therefore
++    // resolved via DisplayManager at every compositor window creation and never
++    // hardcoded. A DisplayListener keeps the enumeration fresh on (re)plug.
++    private static final int CV10_FLAG_PRESENTATION = 2;  // Display.FLAG_PRESENTATION
++    private static final int CV10_FLAG_TRUSTED = 16;      // Display.FLAG_TRUSTED
++    private static final Object sCv10Sync = new Object();
++    private static boolean sCv10ListenerRegistered = false;
++
++    private static boolean looksLikeCv10(@NonNull Display dp) {
++        if ((dp.getFlags() & (CV10_FLAG_PRESENTATION | CV10_FLAG_TRUSTED))
++                != (CV10_FLAG_PRESENTATION | CV10_FLAG_TRUSTED)) {
++            return false;
++        }
++        for (Display.Mode mode : dp.getSupportedModes()) {
++            int w = mode.getPhysicalWidth();
++            int h = mode.getPhysicalHeight();
++            if ((w == 3200 && h == 1600) || (w == 1600 && h == 3200)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /**
++     * Enumerate displays and return the CV10 display id, or -1 when absent
++     * (native then falls back to the default display). Called by native code
++     * through the JNI wrapper before each comp window creation.
++     */
++    @Keep
++    public static int findCv10DisplayId(@NonNull Context context) {
++        synchronized (sCv10Sync) {
++            DisplayManager dm =
++                    (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
++            if (!sCv10ListenerRegistered) {
++                try {
++                    dm.registerDisplayListener(
++                            new DisplayManager.DisplayListener() {
++                                @Override public void onDisplayAdded(int displayId) {
++                                    Log.i(TAG, "display added: " + displayId + " (CV10 re-enumeration pending)");
++                                }
++
++                                @Override public void onDisplayRemoved(int displayId) {
++                                    Log.i(TAG, "display removed: " + displayId + " (CV10 re-enumeration pending)");
++                                }
++
++                                @Override public void onDisplayChanged(int displayId) {}
++                            },
++                            null);
++                    sCv10ListenerRegistered = true;
++                } catch (Throwable t) {
++                    Log.w(TAG, "registerDisplayListener failed: " + t);
++                }
++            }
++            int found = -1;
++            for (Display dp : dm.getDisplays()) {
++                if (dp.getDisplayId() != Display.DEFAULT_DISPLAY && looksLikeCv10(dp)) {
++                    found = dp.getDisplayId();
++                    break;
++                }
++            }
++            if (found >= 0) {
++                Log.i(TAG, "CV10 display enumerated: displayId=" + found);
++            } else {
++                Log.i(TAG, "CV10 display not present (fallback to display 0 stand-in)");
++            }
++            return found;
++        }
++    }
++
+     @NonNull @Keep
+     public static DisplayMetrics getDisplayMetrics(@NonNull Context context) {
+         DisplayMetrics displayMetrics = new DisplayMetrics();
