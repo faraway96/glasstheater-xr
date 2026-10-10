@@ -260,6 +260,15 @@ init_xr(Engine *e)
 	ici.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
 	ici.enabledExtensionCount = 2;
 	ici.enabledExtensionNames = extensions;
+
+	/* XR_KHR_android_create_instance:Android 平台必需,否则 loader 报
+	 * "Did not find XrInstanceCreateInfoAndroidKHR in chain"(xrCreateInstance -1)。
+	 * VM/Activity 从 native_app_glue 保存的 ANativeActivity 取(onCreate 回调参数)。 */
+	XrInstanceCreateInfoAndroidKHR android_ici = {0};
+	android_ici.type = XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR;
+	android_ici.applicationVM = e->activity->vm;
+	android_ici.applicationActivity = e->activity->clazz;
+	ici.next = (const void *)&android_ici;
 	XR_CHECK(xrCreateInstance(&ici, &e->instance), "xrCreateInstance");
 
 	XrSystemGetInfo sgi = {0};
