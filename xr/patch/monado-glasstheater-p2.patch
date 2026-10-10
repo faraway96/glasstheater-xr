@@ -493,3 +493,19 @@ index fecd235..cef2713 100644
      <application
          android:name="org.freedesktop.monado.openxr_runtime.MonadoOpenXrApplication"
          android:allowBackup="true"
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c4c06a0..3ab2528 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -513,9 +513,9 @@ list(
+ # Can be overridden from outside/command line
+ if(ANDROID AND NOT XRT_ANDROID_PACKAGE)
+ 	if(XRT_FEATURE_SERVICE)
+-		set(XRT_ANDROID_PACKAGE "org.freedesktop.monado.openxr_runtime.out_of_process")
++		set(XRT_ANDROID_PACKAGE "com.vrglass.glasstheater.xr")
+ 	else()
+-		set(XRT_ANDROID_PACKAGE "org.freedesktop.monado.openxr_runtime.in_process")
++		set(XRT_ANDROID_PACKAGE "com.vrglass.glasstheater.xr")
+ 	endif()
+ endif()
+ 
