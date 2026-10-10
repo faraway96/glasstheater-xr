@@ -39,10 +39,10 @@ index 7b647b6..12e6b70 100644
  	return 1;
 diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
 new file mode 100644
-index 0000000..514d092
+index 0000000..2385a0a
 --- /dev/null
 +++ b/src/xrt/drivers/android/cv10_hmd.c
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,341 @@
 +// Copyright 2026, GlassTheater project.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
@@ -75,9 +75,11 @@ index 0000000..514d092
 +#include <netinet/in.h>
 +#include <string.h>
 +#include <sys/socket.h>
++#include <sys/time.h>
 +#include <unistd.h>
 +#include <arpa/inet.h>
 +#include <errno.h>
++#include <stdio.h>
 +
 +DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
 +
@@ -104,6 +106,7 @@ index 0000000..514d092
 +	struct xrt_device base;
 +	struct os_thread_helper oth;
 +	struct os_mutex lock;
++	struct u_cardboard_distortion cardboard;
 +
 +	//! UDP socket (bound 127.0.0.1:42430), owned by the receive thread.
 +	int sock;
@@ -163,18 +166,12 @@ index 0000000..514d092
 +		r.z /= len;
 +		r.w /= len;
 +	} else {
-+		*r = *a;
++		r = *a;
 +	}
 +	return r;
 +}
 +
 +//! Little-endian readers for the fixed 32-byte 'I' frame (DES-07 §4.3).
-+static inline uint16_t
-+cv10_le16(const uint8_t *p)
-+{
-+	return (uint16_t)(p[0] | (p[1] << 8));
-+}
-+
 +static inline uint32_t
 +cv10_le32(const uint8_t *p)
 +{
@@ -197,6 +194,8 @@ index 0000000..514d092
 +                          struct xrt_space_relation *out_relation)
 +{
 +	struct cv10_hmd *d = cv10_hmd(xdev);
++
++	(void)name; // 单一输入: XRT_INPUT_GENERIC_HEAD_POSE
 +
 +	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
 +
