@@ -1,9 +1,9 @@
 diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
 new file mode 100644
-index 0000000..09abed6
+index 0000000..a69cbcc
 --- /dev/null
 +++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,172 @@
 +// Copyright 2026, GlassTheater project.
 +// SPDX-License-Identifier: BSL-1.0
 +package org.freedesktop.monado.auxiliary;
@@ -32,6 +32,17 @@ index 0000000..09abed6
 +    private static final String TAG = "GtXrEvents";
 +
 +    private static final String SHELL_PACKAGE = "com.vrglass.glasstheater";
++    /**
++     * Shell-side event receiver, addressed by EXPLICIT component.
++     *插镜实证 (P3 iter3, CV10 displayId=26 session): package-scoped implicit
++     * broadcasts (setPackage+action) are silently dropped by this ROM's
++     * broadcast delivery limits — every runtime event was lost (shell saw the
++     * 8s XR_READY timeout while the runtime had sent). Explicit -n delivery
++     * of the same action reached the shell instantly. Root cause of the
++     * package-scope drop noted for later investigation.
++     */
++    private static final String SHELL_EVENT_RECEIVER =
++            "com.vrglass.glasstheater.xr.XrEventReceiver";
 +    /** Sender-side guard for our XR_PREPARE receiver (signature, same keystore). */
 +    private static final String PERM_XR_BRIDGE = "com.vrglass.glasstheater.permission.XR_BRIDGE";
 +
@@ -155,7 +166,7 @@ index 0000000..09abed6
 +            if (app == null) {
 +                app = c;
 +            }
-+            Intent i = new Intent(action).setPackage(SHELL_PACKAGE);
++            Intent i = new Intent(action).setClassName(SHELL_PACKAGE, SHELL_EVENT_RECEIVER);
 +            if (ACTION_XR_EXITED.equals(action)) {
 +                i.putExtra("reason", reason);
 +            }
