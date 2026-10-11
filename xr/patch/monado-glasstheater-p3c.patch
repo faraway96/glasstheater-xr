@@ -1,9 +1,9 @@
 diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
 new file mode 100644
-index 0000000..a69cbcc
+index 0000000..2b2ccf3
 --- /dev/null
 +++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,186 @@
 +// Copyright 2026, GlassTheater project.
 +// SPDX-License-Identifier: BSL-1.0
 +package org.freedesktop.monado.auxiliary;
@@ -161,23 +161,37 @@ index 0000000..a69cbcc
 +            };
 +
 +    private static void sendEvent(Context c, String action, int reason) {
++        // P3.1 案A 取证增强: 显式组件修复后广播仍零痕迹(未进系统队列) — 本版做三件事:
++        // ①发送上下文单源=init 捕获的 appContext(排除 displayContext 派生串扰);
++        // ②FLAG_INCLUDE_STOPPED_PACKAGES(壳进程被判 stopped 的可能性排除);
++        // ③前后细日志+Throwable 全栈(此前 catch 只打 toString, 静默吞栈)。
 +        try {
-+            Context app = c.getApplicationContext();
++            Context app;
++            synchronized (sSync) {
++                app = sAppContext;
++            }
++            if (app == null) {
++                app = c.getApplicationContext();
++            }
 +            if (app == null) {
 +                app = c;
 +            }
 +            Intent i = new Intent(action).setClassName(SHELL_PACKAGE, SHELL_EVENT_RECEIVER);
++            i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
 +            if (ACTION_XR_EXITED.equals(action)) {
 +                i.putExtra("reason", reason);
 +            }
++            Log.i(TAG, "send: " + action + " ctx=" + app.getClass().getName()
++                    + " pkg=" + app.getPackageName());
 +            app.sendBroadcast(i);
++            Log.i(TAG, "send ok: " + action);
 +        } catch (Throwable t) {
-+            Log.w(TAG, "send " + action + " failed: " + t);
++            Log.w(TAG, "send " + action + " FAILED: " + Log.getStackTraceString(t));
 +        }
 +    }
 +}
 diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
-index 45498e7..80eff41 100644
+index 45498e7..3c4fbe5 100644
 --- a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
 +++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
 @@ -54,6 +54,8 @@ public class MonadoView extends SurfaceView
@@ -189,7 +203,7 @@ index 45498e7..80eff41 100644
      }
  
      private MonadoView(Context context, long nativePointer) {
-@@ -281,6 +354,8 @@ public class MonadoView extends SurfaceView
+@@ -281,6 +370,8 @@ public class MonadoView extends SurfaceView
              currentSurfaceHolderSync.notifyAll();
          }
          Log.i(TAG, "surfaceCreated: Got a surface holder!");
@@ -198,7 +212,7 @@ index 45498e7..80eff41 100644
      }
  
      @Override
-@@ -316,6 +391,8 @@ public class MonadoView extends SurfaceView
+@@ -316,6 +407,8 @@ public class MonadoView extends SurfaceView
          }
          if (lost) {
              // ! @todo this function should notify native code that the surface is gone.

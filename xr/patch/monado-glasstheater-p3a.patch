@@ -1,37 +1,3 @@
-diff --git a/src/xrt/compositor/main/comp_window_android.c b/src/xrt/compositor/main/comp_window_android.c
-index 834e42d..d6372b9 100644
---- a/src/xrt/compositor/main/comp_window_android.c
-+++ b/src/xrt/compositor/main/comp_window_android.c
-@@ -88,11 +88,27 @@ comp_window_android_update_window_title(struct comp_target *ct, const char *titl
- static struct ANativeWindow *
- _create_android_window(struct comp_window_android *cwa)
- {
--	// 0 means default display
-+	// GlassTheater P3 (A1, DES-07 §3.1 ③): hand the compositor window over to
-+	// the CV10 external display (TRUSTED+PRESENTATION 3200x1600). The display
-+	// id drifts (9 -> 10 observed on the target device) so it is resolved
-+	// dynamically via DisplayManager each session — never hardcoded.
-+	// Fallback: when no CV10 display is enumerated, keep display 0 (the phone
-+	// screen acts as a no-glasses stand-in), i.e. a code-path level rollback.
-+	int32_t display_id = 0;
-+	int32_t cv10_display_id = android_custom_surface_find_cv10_display(
-+	    android_globals_get_vm(), android_globals_get_context());
-+	if (cv10_display_id >= 0) {
-+		display_id = cv10_display_id;
-+		COMP_INFO(cwa->base.base.c, "CV10 display found: handing compositor window over to display %d",
-+		          display_id);
-+	} else {
-+		COMP_WARN(cwa->base.base.c,
-+		          "CV10 display not found: falling back to default display 0 (no-glasses stand-in)");
-+	}
- 	cwa->custom_surface = android_custom_surface_async_start( //
- 	    android_globals_get_vm(),                             // vm
- 	    android_globals_get_context(),                        // context
--	    0,                                                    // display_id
-+	    display_id,                                           // display_id (dynamic, CV10 first)
- 	    WINDOW_TITLE,                                         // title in dumpsys
- 	    0);                                                   // preferred_display_mode_id
- 
 diff --git a/src/xrt/auxiliary/android/android_custom_surface.h b/src/xrt/auxiliary/android/android_custom_surface.h
 index 7874b96..b9aae38 100644
 --- a/src/xrt/auxiliary/android/android_custom_surface.h
@@ -153,11 +119,45 @@ index e361e91..009b7a3 100644
  	{}
  
  	ActivityLifecycleListener::Meta::Meta(jni::jclass clazz)
+diff --git a/src/xrt/compositor/main/comp_window_android.c b/src/xrt/compositor/main/comp_window_android.c
+index 834e42d..26bc767 100644
+--- a/src/xrt/compositor/main/comp_window_android.c
++++ b/src/xrt/compositor/main/comp_window_android.c
+@@ -88,11 +88,27 @@ comp_window_android_update_window_title(struct comp_target *ct, const char *titl
+ static struct ANativeWindow *
+ _create_android_window(struct comp_window_android *cwa)
+ {
+-	// 0 means default display
++	// GlassTheater P3 (A1, DES-07 §3.1 ③): hand the compositor window over to
++	// the CV10 external display (TRUSTED+PRESENTATION 3200x1600). The display
++	// id drifts (9 -> 10 observed on the target device) so it is resolved
++	// dynamically via DisplayManager each session — never hardcoded.
++	// Fallback: when no CV10 display is enumerated, keep display 0 (the phone
++	// screen acts as a no-glasses stand-in), i.e. a code-path level rollback.
++	int32_t display_id = 0;
++	int32_t cv10_display_id = android_custom_surface_find_cv10_display(
++	    android_globals_get_vm(), android_globals_get_context());
++	if (cv10_display_id >= 0) {
++		display_id = cv10_display_id;
++		COMP_INFO(cwa->base.base.c, "CV10 display found: handing compositor window over to display %d",
++		          display_id);
++	} else {
++		COMP_WARN(cwa->base.base.c,
++		          "CV10 display not found: falling back to default display 0 (no-glasses stand-in)");
++	}
+ 	cwa->custom_surface = android_custom_surface_async_start( //
+ 	    android_globals_get_vm(),                             // vm
+ 	    android_globals_get_context(),                        // context
+-	    0,                                                    // display_id
++	    display_id,                                           // display_id (dynamic, CV10 first)
+ 	    WINDOW_TITLE,                                         // title in dumpsys
+ 	    0);                                                   // preferred_display_mode_id
+ 
 diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
-index 45498e7..80eff41 100644
+index 45498e7..3c4fbe5 100644
 --- a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
 +++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
-@@ -133,6 +135,77 @@ public class MonadoView extends SurfaceView
+@@ -133,6 +135,93 @@ public class MonadoView extends SurfaceView
                  });
      }
  
@@ -176,6 +176,9 @@ index 45498e7..80eff41 100644
 +                != (CV10_FLAG_PRESENTATION | CV10_FLAG_TRUSTED)) {
 +            return false;
 +        }
++        // P3.1 案B: 空载自动灭屏(override state=OFF)时 getSupportedModes 可能返回空集
++        // (实机 displayId=46 HUAWEIAV03 3200x1600@90 EXTERNAL 漏判实证) — 状态不过滤,
++        // 模式不中时以 getRealSize 兜底;状态过滤本就不存在, 仅按 flags/尺寸判定。
 +        for (Display.Mode mode : dp.getSupportedModes()) {
 +            int w = mode.getPhysicalWidth();
 +            int h = mode.getPhysicalHeight();
@@ -183,7 +186,9 @@ index 45498e7..80eff41 100644
 +                return true;
 +            }
 +        }
-+        return false;
++        android.graphics.Point sz = new android.graphics.Point();
++        dp.getRealSize(sz);
++        return (sz.x == 3200 && sz.y == 1600) || (sz.x == 1600 && sz.y == 3200);
 +    }
 +
 +    /**
@@ -227,6 +232,17 @@ index 45498e7..80eff41 100644
 +                Log.i(TAG, "CV10 display enumerated: displayId=" + found);
 +            } else {
 +                Log.i(TAG, "CV10 display not present (fallback to display 0 stand-in)");
++                // P3.1 案B 取证: 未命中时全量 dump 各 display 谓词要素(漏判可一眼归因)
++                for (Display dp : dm.getDisplays()) {
++                    android.graphics.Point sz = new android.graphics.Point();
++                    dp.getRealSize(sz);
++                    StringBuilder sb = new StringBuilder("display ").append(dp.getDisplayId())
++                            .append(" name=").append(dp.getName())
++                            .append(" flags=0x").append(Integer.toHexString(dp.getFlags()))
++                            .append(" size=").append(sz.x).append('x').append(sz.y)
++                            .append(" modes=").append(dp.getSupportedModes().length);
++                    Log.i(TAG, "enum: " + sb);
++                }
 +            }
 +            return found;
 +        }

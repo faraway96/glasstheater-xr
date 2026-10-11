@@ -1,7 +1,8 @@
 diff --git a/src/xrt/compositor/main/comp_window_android.c b/src/xrt/compositor/main/comp_window_android.c
+index 834e42d..26bc767 100644
 --- a/src/xrt/compositor/main/comp_window_android.c
 +++ b/src/xrt/compositor/main/comp_window_android.c
-@@ -161,9 +161,24 @@
+@@ -145,9 +161,24 @@ comp_window_android_init_swapchain(struct comp_target *ct, uint32_t width, uint3
  
  	struct ANativeWindow *window = NULL;
  
