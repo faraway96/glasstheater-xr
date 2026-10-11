@@ -191,7 +191,7 @@ index 0000000..2b2ccf3
 +    }
 +}
 diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
-index 45498e7..3c4fbe5 100644
+index 45498e7..7e735bf 100644
 --- a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
 +++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
 @@ -54,6 +54,8 @@ public class MonadoView extends SurfaceView
@@ -203,7 +203,7 @@ index 45498e7..3c4fbe5 100644
      }
  
      private MonadoView(Context context, long nativePointer) {
-@@ -281,6 +370,8 @@ public class MonadoView extends SurfaceView
+@@ -281,6 +378,8 @@ public class MonadoView extends SurfaceView
              currentSurfaceHolderSync.notifyAll();
          }
          Log.i(TAG, "surfaceCreated: Got a surface holder!");
@@ -212,7 +212,7 @@ index 45498e7..3c4fbe5 100644
      }
  
      @Override
-@@ -316,6 +407,8 @@ public class MonadoView extends SurfaceView
+@@ -316,6 +415,8 @@ public class MonadoView extends SurfaceView
          }
          if (lost) {
              // ! @todo this function should notify native code that the surface is gone.

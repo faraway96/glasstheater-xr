@@ -154,10 +154,10 @@ index 834e42d..26bc767 100644
  	    0);                                                   // preferred_display_mode_id
  
 diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
-index 45498e7..3c4fbe5 100644
+index 45498e7..7e735bf 100644
 --- a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
 +++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
-@@ -133,6 +135,93 @@ public class MonadoView extends SurfaceView
+@@ -133,6 +135,101 @@ public class MonadoView extends SurfaceView
                  });
      }
  
@@ -167,28 +167,36 @@ index 45498e7..3c4fbe5 100644
 +    // resolved via DisplayManager at every compositor window creation and never
 +    // hardcoded. A DisplayListener keeps the enumeration fresh on (re)plug.
 +    private static final int CV10_FLAG_PRESENTATION = 2;  // Display.FLAG_PRESENTATION
-+    private static final int CV10_FLAG_TRUSTED = 16;      // Display.FLAG_TRUSTED
 +    private static final Object sCv10Sync = new Object();
++
++    /**
++     * P3.2 件1(二修): CV10 谓词纯函数(无镜单测可钉)。实机 dumpsys/MonadoView enum
++     * 转储铁证: CV10 display 7 name=HUAWEIAV03 flags=0x808b size=3200x1600 modes=4
++     * 被旧掩码拒绝——旧常量把 TRUSTED 当 0x10, 实机布局 TRUSTED=0x800(0x808b 已置位),
++     * flag 位级依赖脆弱。放宽为: 名前缀 HUAWEIAV03(实测定案) || PRESENTATION+3200x1600;
++     * 47=innermirror(VIRTUAL 1920x1200) 天然排除。
++     */
++    static boolean cv10Predicate(String name, int flags, int w, int h) {
++        if (name != null && name.startsWith("HUAWEIAV03")) return true;
++        if ((flags & CV10_FLAG_PRESENTATION) == 0) return false;
++        return (w == 3200 && h == 1600) || (w == 1600 && h == 3200);
++    }
 +    private static boolean sCv10ListenerRegistered = false;
 +
 +    private static boolean looksLikeCv10(@NonNull Display dp) {
-+        if ((dp.getFlags() & (CV10_FLAG_PRESENTATION | CV10_FLAG_TRUSTED))
-+                != (CV10_FLAG_PRESENTATION | CV10_FLAG_TRUSTED)) {
-+            return false;
++        // P3.2 件1: 谓词收口到纯函数(见 cv10Predicate 注); 空载 OFF modes 空集时
++        // getRealSize 兜底(P3.1 案B), 状态不参与判定。
++        if (cv10Predicate(String.valueOf(dp.getName()), dp.getFlags(), 0, 0)) {
++            return true;
 +        }
-+        // P3.1 案B: 空载自动灭屏(override state=OFF)时 getSupportedModes 可能返回空集
-+        // (实机 displayId=46 HUAWEIAV03 3200x1600@90 EXTERNAL 漏判实证) — 状态不过滤,
-+        // 模式不中时以 getRealSize 兜底;状态过滤本就不存在, 仅按 flags/尺寸判定。
 +        for (Display.Mode mode : dp.getSupportedModes()) {
-+            int w = mode.getPhysicalWidth();
-+            int h = mode.getPhysicalHeight();
-+            if ((w == 3200 && h == 1600) || (w == 1600 && h == 3200)) {
++            if (cv10Predicate(null, dp.getFlags(), mode.getPhysicalWidth(), mode.getPhysicalHeight())) {
 +                return true;
 +            }
 +        }
 +        android.graphics.Point sz = new android.graphics.Point();
 +        dp.getRealSize(sz);
-+        return (sz.x == 3200 && sz.y == 1600) || (sz.x == 1600 && sz.y == 3200);
++        return cv10Predicate(null, dp.getFlags(), sz.x, sz.y);
 +    }
 +
 +    /**
