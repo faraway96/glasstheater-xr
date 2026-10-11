@@ -141,6 +141,14 @@ jobs:
           grep -n "ACTION_XR_READY" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
           grep -n "XR_PREPARE" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
 
+      - name: 应用 GlassTheater P3.1 patch(p3d comp 裁决前移:CV10 在场无条件自建窗口,忽略客户端缓存表面)
+        run: |
+          git -C monado apply --check ../xr/patch/monado-glasstheater-p3d.patch
+          git -C monado apply ../xr/patch/monado-glasstheater-p3d.patch
+          # XR-P3.1 断言: 裁决前移分支存在(CV10 present → self-build, 客户端表面忽略)
+          grep -n "CV10 display .* present: ignoring client-cached surface" monado/src/xrt/compositor/main/comp_window_android.c
+          grep -n "cv10_display_id >= 0" monado/src/xrt/compositor/main/comp_window_android.c
+
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
         run: |

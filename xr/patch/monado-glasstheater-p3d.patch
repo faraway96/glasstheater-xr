@@ -1,0 +1,28 @@
+diff --git a/src/xrt/compositor/main/comp_window_android.c b/src/xrt/compositor/main/comp_window_android.c
+--- a/src/xrt/compositor/main/comp_window_android.c
++++ b/src/xrt/compositor/main/comp_window_android.c
+@@ -161,9 +161,24 @@
+ 
+ 	struct ANativeWindow *window = NULL;
+ 
++	// GlassTheater P3.1 (B): display adjudication moved ahead of surface source.
++	// When the CV10 external display is present, ALWAYS self-build the compositor
++	// window on it (dynamically resolved display id) and ignore any cached client
++	// surface — zero-modification clients carry their own MonadoView on the phone
++	// display, which would otherwise pin the compositor to that display
++	// (插镜实锤: 854x747 client view). Absent CV10 → original branch order (client
++	// surface first = zero regression).
++	int32_t cv10_display_id = android_custom_surface_find_cv10_display(
++	    android_globals_get_vm(), android_globals_get_context());
+ 	if (android_globals_get_activity() != NULL) {
+ 		/* In process: Creating surface from activity */
+ 		window = _create_android_window(cwa);
++	} else if (cv10_display_id >= 0) {
++		/* Out of process: CV10 present — self-build on it (client surface ignored) */
++		COMP_INFO(cwa->base.base.c,
++		          "CV10 display %d present: ignoring client-cached surface, self-building comp window",
++		          cv10_display_id);
++		window = _create_android_window(cwa);
+ 	} else if (android_custom_surface_can_draw_overlays(android_globals_get_vm(), android_globals_get_context())) {
+ 		/* Out of process: Create surface */
+ 		window = _create_android_window(cwa);
