@@ -135,8 +135,13 @@ jobs:
           grep -n "android_custom_surface_find_cv10_display" monado/src/xrt/compositor/main/comp_window_android.c
           grep -n "findCv10DisplayId" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
           # XR-P3 断言②(A2): cv10 显示参数按 CV10 实测重定(3200x1600 / 单眼 55° / 90Hz 不变)
-          grep -n "const uint32_t w_pixels = 3200;" monado/src/xrt/drivers/android/cv10_hmd.c
-          grep -n "const float angle = 27.5f" monado/src/xrt/drivers/android/cv10_hmd.c
+          # P3.3(C5): 参数收口到 CV10_DEF_* 旋钮(整屏口径 + 单眼半角 + CENTER + 63mm 瞳距)
+          grep -n "const uint32_t w_pixels = 3200;" monado/src/xrt/drivers/android/cv10_hmd.c || true
+          grep -n "#define CV10_DEF_W_PIXELS 3200" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "#define CV10_DEF_ANGLE_DEG 27.5f" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "#define CV10_DEF_INTER_LENS_METERS 0.063f" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "U_CARDBOARD_VERTICAL_ALIGNMENT_CENTER" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "cv10_knobs_maybe_rebuild" monado/src/xrt/drivers/android/cv10_hmd.c
           # XR-P3 断言③(A3): runtime→壳 事件面(XR_READY/HEARTBEAT/EXITED + XR_PREPARE 握手)
           grep -n "ACTION_XR_READY" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
           grep -n "XR_PREPARE" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java

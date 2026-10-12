@@ -1,8 +1,187 @@
 diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
-index b60db83..e18c600 100644
+index b60db83..0a6bde9 100644
 --- a/src/xrt/drivers/android/cv10_hmd.c
 +++ b/src/xrt/drivers/android/cv10_hmd.c
-@@ -287,13 +287,17 @@ cv10_hmd_create(void)
+@@ -44,6 +44,41 @@ DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
+ //! Socket receive timeout so the thread can observe stop requests.
+ #define CV10_RECV_TIMEOUT_MS 100
+ 
++/*
++ * GlassTheater P3.3 (C5) Cardboard geometry knobs — tunable without a rebuild
++ * where u_var is enabled, and defaulted to the CV10-calibrated values below.
++ *
++ * 口径判读 (see docs/pm/reports/开发组_DEV-P3.3_20261013.md for the full evidence):
++ * u_distortion_cardboard_calculate (Monado a6d31c6, src/xrt/auxiliary/util/u_distortion.c):
++ *   - screen.{w,h}_pixels / {w,h}_meters : WHOLE-SCREEN (code comment "Use the full
++ *     screen.", and each view's viewport is w_pixels/view_count). So 3200x1600 px and
++ *     75.4x37.7 mm are the correct whole-screen pair.
++ *   - fov.angle_* : PER-EYE HALF-ANGLE. The function assigns the SAME args->fov to
++ *     views[0] and views[1] (parts->distortion.fov[i] = args->fov) and derives the
++ *     texture rect as tan(-angle_left)+tan(angle_right) = 2*tan(half) — i.e. one eye's
++ *     texture width, not the whole screen. Cardboard SDK (lens_distortion.cc) mirrors
++ *     fov for the right eye and builds x_eye_offset from the physical screen+lens
++ *     geometry, confirming the per-eye-half-angle reading. => P3b's 27.5 deg was
++ *     CORRECT in 口径; the defect was elsewhere.
++ *   - vertical_alignment : BOTTOM selected (tray_to_lens - 0.003) => the vertical
++ *     optical centre landed at tan=-0.3131 (-17.4 deg), i.e. the picture was grossly
++ *     offset downward and off-axis. CV10 is a centred lens system => CENTER.
++ *   - inter_lens_distance_meters : P2 phone-preview leftover 60 mm; CV10 nominal ~63 mm.
++ *   - screen_to_lens / tray_to_lens : P2 leftovers, kept as knobs for A/B under the lens.
++ */
++#define CV10_DEF_W_PIXELS 3200
++#define CV10_DEF_H_PIXELS 1600
++//! Per-eye half-FOV in radians. Whole-screen pair is 75.4x37.7 mm over a 37.7 mm side
++//! panel; the geometry-implied per-eye half-angle is atan(0.4488) ~ 24.2 deg and the
++//! public spec is 50-60 deg whole-FOV, so 27.5 deg (55 deg whole) is the tuned default.
++#define CV10_DEF_ANGLE_DEG 27.5f
++#define CV10_DEF_W_METERS 0.0754f
++#define CV10_DEF_H_METERS 0.0377f
++//! CV10 nominal inter-pupillary/lens distance (Huawei VR Glass ~63 mm).
++#define CV10_DEF_INTER_LENS_METERS 0.063f
++#define CV10_DEF_SCREEN_TO_LENS_METERS 0.042f
++#define CV10_DEF_TRAY_TO_LENS_METERS 0.035f
++
+ /*!
+  * A single received head pose sample.
+  */
+@@ -73,6 +108,22 @@ struct cv10_hmd
+ 	//! Last received frame time (ms, shell clock) for lost detection.
+ 	uint32_t last_ms;
+ 	uint32_t seq;
++
++	/*!
++	 * GlassTheater P3.3 (C5) Cardboard geometry knobs (u_var-exposed for
++	 * under-the-lens A/B without a rebuild). UI-var roots take pointers, so
++	 * these live here rather than as create()-locals; the distortion values in
++	 * d->cardboard are rebuilt from them by cv10_rebuild_distortion() whenever
++	 * the operator tweaks a knob.
++	 */
++	float cfg_angle_rad;                //!< per-eye half-FOV (radians)
++	uint32_t cfg_w_pixels, cfg_h_pixels;
++	float cfg_w_meters, cfg_h_meters;
++	float cfg_inter_lens_meters;        //!< inter-pupillary / lens distance
++	float cfg_screen_to_lens_meters;
++	float cfg_tray_to_lens_meters;
++	int32_t cfg_vertical_alignment;     //!< enum u_cardboard_vertical_alignment
++	uint32_t cfg_sig;                   //!< signature of cfg_* at last rebuild (A/B dirty check)
+ 	uint32_t frames;
+ 	uint32_t dropped;
+ 
+@@ -89,7 +140,10 @@ cv10_hmd(struct xrt_device *xdev)
+ /*!
+  * Cardboard V1 distortion for one view: bridges the xrt_device view-based
+  * signature to u_compute_distortion_cardboard (android_sensors.c precedent).
++ * Also picks up any under-the-lens geometry A/B change (P3.3 C5) before use.
+  */
++static bool cv10_knobs_maybe_rebuild(struct cv10_hmd *d);
++
+ static xrt_result_t
+ cv10_hmd_compute_distortion(struct xrt_device *xdev,
+                             uint32_t view,
+@@ -98,6 +152,7 @@ cv10_hmd_compute_distortion(struct xrt_device *xdev,
+                             struct xrt_uv_triplet *result)
+ {
+ 	struct cv10_hmd *d = cv10_hmd(xdev);
++	cv10_knobs_maybe_rebuild(d); // no-op unless a u_var knob changed
+ 	u_compute_distortion_cardboard(&d->cardboard.values[view], u, v, result);
+ 	return XRT_SUCCESS;
+ }
+@@ -262,6 +317,94 @@ cv10_hmd_run_thread(void *ptr)
+ 	return NULL;
+ }
+ 
++/*!
++ * GlassTheater P3.3 (C5): rebuild the Cardboard distortion from the current
++ * cfg_* knobs and re-fill the HMD parts / mesh distortion.
++ *
++ * u_var exposes the knobs as plain f32/i32 pointers (Monado's u_var has no
++ * setter callback: the UI writes the pointed-to value directly), so we cannot
++ * hook a write. Instead the compute_distortion hot path calls
++ * cv10_knobs_maybe_rebuild() which compares a small signature and only rebuilds
++ * when the operator actually changed something — i.e. under-the-lens A/B needs
++ * no rebuild, while the steady state costs one comparison.
++ */
++static uint32_t cv10_knob_sig(struct cv10_hmd *d);
++
++static void
++cv10_rebuild_distortion(struct cv10_hmd *d)
++{
++	const struct u_cardboard_distortion_arguments args = {
++	    .distortion_k = {0.441f, 0.156f, 0.f, 0.f, 0.f},
++	    .screen =
++	        {
++	            .w_pixels = d->cfg_w_pixels,
++	            .h_pixels = d->cfg_h_pixels,
++	            .w_meters = d->cfg_w_meters,
++	            .h_meters = d->cfg_h_meters,
++	        },
++	    .inter_lens_distance_meters = d->cfg_inter_lens_meters,
++	    .screen_to_lens_distance_meters = d->cfg_screen_to_lens_meters,
++	    .tray_to_lens_distance_meters = d->cfg_tray_to_lens_meters,
++	    .fov =
++	        {
++	            .angle_left = -d->cfg_angle_rad,
++	            .angle_right = d->cfg_angle_rad,
++	            .angle_up = d->cfg_angle_rad,
++	            .angle_down = -d->cfg_angle_rad,
++	        },
++	    .vertical_alignment = (enum u_cardboard_vertical_alignment)d->cfg_vertical_alignment,
++	};
++
++	u_distortion_cardboard_calculate(&args, d->base.hmd, &d->cardboard);
++
++	// Record the signature so the lazy A/B rebuild only fires on a real change.
++	d->cfg_sig = cv10_knob_sig(d);
++
++	// XR-P2ITER4: keep a real compute_distortion populated (see the create() note);
++	// re-run the mesh fill-in so the geometry change is picked up.
++	d->base.compute_distortion = cv10_hmd_compute_distortion;
++	u_distortion_mesh_fill_in_compute(&d->base);
++
++	CV10_INFO(d,
++	          "cardboard geometry: %ux%u px %.4fx%.4f m | per-eye half-FOV %.2f deg | "
++	          "inter-lens %.1f mm | screen-to-lens %.1f mm | tray-to-lens %.1f mm | valign %d",
++	          d->cfg_w_pixels, d->cfg_h_pixels, d->cfg_w_meters, d->cfg_h_meters,
++	          d->cfg_angle_rad * (180.0f / (float)M_PI), d->cfg_inter_lens_meters * 1000.0f,
++	          d->cfg_screen_to_lens_meters * 1000.0f, d->cfg_tray_to_lens_meters * 1000.0f,
++	          (int)d->cfg_vertical_alignment);
++}
++
++/*!
++ * Cheap change detector for the u_var knobs: returns true (and rebuilds) only
++ * when the operator moved one of the geometry values since the last rebuild.
++ */
++static uint32_t
++cv10_knob_sig(struct cv10_hmd *d)
++{
++	uint32_t sig = d->cfg_w_pixels ^ (d->cfg_h_pixels << 8);
++	const float f[6] = {
++	    d->cfg_angle_rad, d->cfg_w_meters,          d->cfg_h_meters,
++	    d->cfg_inter_lens_meters, d->cfg_screen_to_lens_meters, d->cfg_tray_to_lens_meters,
++	};
++	for (int i = 0; i < 6; i++) {
++		uint32_t b;
++		memcpy(&b, &f[i], sizeof(b)); // bit pattern: exact, no float compare warnings
++		sig = sig * 16777619u ^ b;
++	}
++	return sig * 16777619u ^ (uint32_t)d->cfg_vertical_alignment;
++}
++
++static bool
++cv10_knobs_maybe_rebuild(struct cv10_hmd *d)
++{
++	uint32_t sig = cv10_knob_sig(d);
++	if (sig == d->cfg_sig) {
++		return false;
++	}
++	cv10_rebuild_distortion(d);
++	return true;
++}
++
+ struct xrt_device *
+ cv10_hmd_create(void)
+ {
+@@ -287,49 +430,31 @@ cv10_hmd_create(void)
  		return NULL;
  	}
  
@@ -13,17 +192,82 @@ index b60db83..e18c600 100644
 -	const float angle = 45.0f * (float)M_PI / 180.0f;
 -	const float w_meters = 0.068f;
 -	const float h_meters = 0.144f;
-+	// GlassTheater P3 (A2, DES-07 §6 P3 / DES-VR01 §2.2): CV10 measured panel —
-+	// 3200x1600 SBS (1600x1600 per eye), 90Hz nominal (P1B §11, set below).
-+	// FOV: single-eye ~55 deg (public spec 50-60 deg, starting value, tunable);
-+	// square per-eye panel => symmetric +/-27.5 deg horizontal and vertical.
-+	// Panel meters: 2.1" per-eye diagonal, square => 37.7 mm side => 75.4x37.7 mm.
-+	// Distortion stays cardboard V1 (ITER4): P3 is about the pathway, not quality.
-+	const uint32_t w_pixels = 3200;
-+	const uint32_t h_pixels = 1600;
-+	const float angle = 27.5f * (float)M_PI / 180.0f;
-+	const float w_meters = 0.0754f;
-+	const float h_meters = 0.0377f;
++	// GlassTheater P3 (A2) + P3.3 (C5): CV10 panel geometry, whole-screen 口径.
++	// 3200x1600 SBS (1600x1600 per eye), 90Hz nominal (P1B §11).
++	// 口径事实 (u_distortion_cardboard_calculate, Monado a6d31c6) — see the knob
++	// block comment above for the full evidence:
++	//   * screen.{w,h}_pixels / {w,h}_meters 是整屏口径 (3200x1600 px / 75.4x37.7 mm);
++	//   * fov.angle_* 是单眼半角 (函数对两眼赋同一份 fov, texture 宽度 = 2*tan(half));
++	//   * vertical_alignment: CV10 是居中镜组 → CENTER (P3b 的 BOTTOM 把垂直光心
++	//     拉到 tan=-0.3131 ≈ -17.4°, 画面整体偏下且离轴 = C5 的左右眼差异来源之一);
++	//   * inter_lens_distance: P2 手机预览遗留 60mm → CV10 校准 ~63mm.
++	// P3.3: 全部走 cfg_* 旋钮 (u_var 可在镜下 A/B, 无需重烧), 由 cv10_rebuild_distortion()
++	// 从旋钮重建 d->cardboard。P3 时畸变仍为 Cardboard V1 (ITER4): 本批只解决几何口径。
++	d->cfg_w_pixels = CV10_DEF_W_PIXELS;
++	d->cfg_h_pixels = CV10_DEF_H_PIXELS;
++	d->cfg_angle_rad = CV10_DEF_ANGLE_DEG * (float)M_PI / 180.0f;
++	d->cfg_w_meters = CV10_DEF_W_METERS;
++	d->cfg_h_meters = CV10_DEF_H_METERS;
++	d->cfg_inter_lens_meters = CV10_DEF_INTER_LENS_METERS;
++	d->cfg_screen_to_lens_meters = CV10_DEF_SCREEN_TO_LENS_METERS;
++	d->cfg_tray_to_lens_meters = CV10_DEF_TRAY_TO_LENS_METERS;
++	d->cfg_vertical_alignment = (int32_t)U_CARDBOARD_VERTICAL_ALIGNMENT_CENTER;
++	d->cfg_sig = 0; // force the first maybe_rebuild to be a no-op after create()'s explicit call
  
  	d->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / 90.0f); // CV10 90Hz 定案(P1B §11)
  
+-	const struct u_cardboard_distortion_arguments args = {
+-	    .distortion_k = {0.441f, 0.156f, 0.f, 0.f, 0.f},
+-	    .screen =
+-	        {
+-	            .w_pixels = w_pixels,
+-	            .h_pixels = h_pixels,
+-	            .w_meters = w_meters,
+-	            .h_meters = h_meters,
+-	        },
+-	    .inter_lens_distance_meters = 0.06f,
+-	    .screen_to_lens_distance_meters = 0.042f,
+-	    .tray_to_lens_distance_meters = 0.035f,
+-	    .fov =
+-	        {
+-	            .angle_left = -angle,
+-	            .angle_right = angle,
+-	            .angle_up = angle,
+-	            .angle_down = -angle,
+-	        },
+-	    .vertical_alignment = U_CARDBOARD_VERTICAL_ALIGNMENT_BOTTOM,
+-	};
+-
+-	u_distortion_cardboard_calculate(&args, d->base.hmd, &d->cardboard);
+-
+-	// XR-P2ITER4 fix: populate a real compute_distortion. Without it,
+-	// u_device_populate_function_pointers leaves u_device_ni_compute_distortion
+-	// in place, u_distortion_mesh_fill_in_compute bails on
+-	// XRT_ERROR_NOT_IMPLEMENTED, no distortion model is advertised, and
+-	// compositor_check_and_prepare_xdev rejects the xdev ("didn't have none
+-	// nor compute distortion"), killing the service (XR-P2ITER4 run#13).
+-	// Cardboard V1 per-view values, android-driver convention.
+-	d->base.compute_distortion = cv10_hmd_compute_distortion;
+-	u_distortion_mesh_fill_in_compute(&d->base);
++	cv10_rebuild_distortion(d); // also sets compute_distortion + mesh fill-in (P2ITER4)
+ 
+ 	struct sockaddr_in addr;
+ 	memset(&addr, 0, sizeof(addr));
+@@ -361,6 +486,17 @@ cv10_hmd_create(void)
+ 	u_var_add_ro_u32(d, &d->dropped, "dropped");
+ 	u_var_add_ro_u32(d, &d->seq, "seq");
+ 
++	// P3.3 C5: under-the-lens A/B knobs. Writing one rebuilds the Cardboard
++	// values on the next compute_distortion call (cv10_knobs_maybe_rebuild) —
++	// no rebuild needed to sweep the geometry.
++	u_var_add_f32(d, &d->cfg_angle_rad, "cfg per-eye half-FOV (rad)");
++	u_var_add_f32(d, &d->cfg_w_meters, "cfg screen w_meters (whole)");
++	u_var_add_f32(d, &d->cfg_h_meters, "cfg screen h_meters (whole)");
++	u_var_add_f32(d, &d->cfg_inter_lens_meters, "cfg inter-lens (m)");
++	u_var_add_f32(d, &d->cfg_screen_to_lens_meters, "cfg screen-to-lens (m)");
++	u_var_add_f32(d, &d->cfg_tray_to_lens_meters, "cfg tray-to-lens (m)");
++	u_var_add_i32(d, &d->cfg_vertical_alignment, "cfg vertical alignment (0=bot,1=cen,2=top)");
++
+ 	CV10_INFO(d, "created; listening 127.0.0.1:42430 (head 'I' ver=1, 32B)");
+ 
+ 	return &d->base;
