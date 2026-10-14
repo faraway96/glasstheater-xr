@@ -154,7 +154,7 @@ jobs:
           grep -n "CV10 display .* present: ignoring client-cached surface" monado/src/xrt/compositor/main/comp_window_android.c
           grep -n "cv10_display_id >= 0" monado/src/xrt/compositor/main/comp_window_android.c
 
-      - name: 应用 GlassTheater P3.5 patch(p3e 批次③: T1 CV10_EYE_ROT 逐眼旋转补偿 + T2 90Hz 帧间隔链路修复)
+      - name: 应用 GlassTheater P3.5 patch(p3e 批次③ T1 CV10_EYE_ROT 逐眼旋转补偿 + T2 90Hz 帧间隔链路修复)
         run: |
           git -C monado apply --check ../xr/patch/monado-glasstheater-p3e.patch
           git -C monado apply ../xr/patch/monado-glasstheater-p3e.patch
