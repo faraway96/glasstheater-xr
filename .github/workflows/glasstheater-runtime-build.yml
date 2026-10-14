@@ -154,6 +154,20 @@ jobs:
           grep -n "CV10 display .* present: ignoring client-cached surface" monado/src/xrt/compositor/main/comp_window_android.c
           grep -n "cv10_display_id >= 0" monado/src/xrt/compositor/main/comp_window_android.c
 
+      - name: 应用 GlassTheater P3.5 patch(p3e 批次③: T1 CV10_EYE_ROT 逐眼旋转补偿 + T2 90Hz 帧间隔链路修复)
+        run: |
+          git -C monado apply --check ../xr/patch/monado-glasstheater-p3e.patch
+          git -C monado apply ../xr/patch/monado-glasstheater-p3e.patch
+          # XR-P3.5 断言①(T1): CV10_EYE_ROT 三态旋钮在位(默认 0=逐位现状) + mesh pos 后处理挂 rebuild
+          grep -n "#define CV10_EYE_ROT_DEFAULT 0" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "cv10_rotate_mesh_pos(d);" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "cfg eye rot (0=off,1=e0+90/e1-90,2=e0-90/e1+90)" monado/src/xrt/drivers/android/cv10_hmd.c
+          # XR-P3.5 断言②(T2): 90Hz 链路两个断点修补(Android request 不回写 interval + preferredDisplayModeId 钉 90Hz mode)
+          grep -n "mirror the desktop branch" monado/src/xrt/compositor/main/comp_compositor.c
+          grep -n "find_preferred_display_mode_id" monado/src/xrt/compositor/main/comp_window_android.c
+          grep -n "findPreferredDisplayModeId" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
+          grep -n "findPreferredDisplayModeId" monado/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
+
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
         run: |

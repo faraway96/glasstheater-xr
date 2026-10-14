@@ -1,0 +1,416 @@
+diff --git a/src/xrt/auxiliary/android/android_custom_surface.cpp b/src/xrt/auxiliary/android/android_custom_surface.cpp
+index c0eddb5..6380032 100644
+--- a/src/xrt/auxiliary/android/android_custom_surface.cpp
++++ b/src/xrt/auxiliary/android/android_custom_surface.cpp
+@@ -176,6 +176,35 @@ android_custom_surface_find_cv10_display(struct _JavaVM *vm, void *context)
+ 	}
+ }
+ 
++int32_t
++android_custom_surface_find_preferred_display_mode_id(struct _JavaVM *vm,
++                                                      void *context,
++                                                      int32_t display_id,
++                                                      int32_t width,
++                                                      int32_t height,
++                                                      float refresh_rate)
++{
++	jni::init(vm);
++
++	try {
++		auto clazz = loadClassFromRuntimeApk((jobject)context, MonadoView::getFullyQualifiedTypeName());
++		if (clazz.isNull()) {
++			U_LOG_E("Could not load class '%s' from package '%s'", MonadoView::getFullyQualifiedTypeName(),
++			        XRT_ANDROID_PACKAGE);
++			return 0;
++		}
++
++		// Teach the wrapper our class before we start to use it.
++		MonadoView::staticInitClass((jclass)clazz.object().getHandle());
++
++		return MonadoView::findPreferredDisplayModeId(
++		    Context((jobject)context), display_id, width, height, refresh_rate);
++	} catch (std::exception const &e) {
++		U_LOG_E("Could not find preferred display mode id: %s", e.what());
++		return 0;
++	}
++}
++
+ void
+ android_custom_surface_destroy(struct android_custom_surface **ptr_custom_surface)
+ {
+diff --git a/src/xrt/auxiliary/android/android_custom_surface.h b/src/xrt/auxiliary/android/android_custom_surface.h
+index b9aae38..fcbb472 100644
+--- a/src/xrt/auxiliary/android/android_custom_surface.h
++++ b/src/xrt/auxiliary/android/android_custom_surface.h
+@@ -81,6 +81,25 @@ struct android_custom_surface;
+ int32_t
+ android_custom_surface_find_cv10_display(struct _JavaVM *vm, void *context);
+ 
++/*!
++ * Resolve the 1-based preferredDisplayModeId of the given display's
++ * highest-refresh mode at the requested resolution (GlassTheater 批次③ T2:
++ * pin the CV10 panel to its 90 Hz mode at comp-window attach time; the
++ * upstream default preferredDisplayModeId=0 leaves SurfaceFlinger in the
++ * boot mode, e.g. 3200x1600@70, which is the 62fps root cause —
++ * XR-VERIFY4 §3). Returns 0 when the display or a matching mode is absent
++ * (caller keeps the "no preference" behavior = zero regression).
++ *
++ * @public @memberof android_custom_surface
++ */
++int32_t
++android_custom_surface_find_preferred_display_mode_id(struct _JavaVM *vm,
++                                                      void *context,
++                                                      int32_t display_id,
++                                                      int32_t width,
++                                                      int32_t height,
++                                                      float refresh_rate);
++
+ struct android_custom_surface *
+ android_custom_surface_async_start(struct _JavaVM *vm,
+                                    void *context,
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
+index 009b7a3..de4b244 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
+@@ -33,7 +33,9 @@ namespace org::freedesktop::monado::auxiliary {
+ 	          classRef().getStaticMethod("getDisplayModeIdWidth", "(Landroid/content/Context;II)I")),
+ 	      getDisplayModeIdHeight(
+ 	          classRef().getStaticMethod("getDisplayModeIdHeight", "(Landroid/content/Context;II)I")),
+-	      findCv10DisplayId(classRef().getStaticMethod("findCv10DisplayId", "(Landroid/content/Context;)I"))
++	      findCv10DisplayId(classRef().getStaticMethod("findCv10DisplayId", "(Landroid/content/Context;)I")),
++	      findPreferredDisplayModeId(
++	          classRef().getStaticMethod("findPreferredDisplayModeId", "(Landroid/content/Context;IIIF)I"))
+ 	{}
+ 
+ 	ActivityLifecycleListener::Meta::Meta(jni::jclass clazz)
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
+index 81b89ef..cbd3837 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
+@@ -151,6 +151,26 @@ namespace org::freedesktop::monado::auxiliary {
+ 		                       int32_t displayId,
+ 		                       int32_t displayModeId);
+ 
++		/*!
++		 * Wrapper for the findPreferredDisplayModeId static method
++		 * (GlassTheater 批次③ T2: resolve the CV10 display's highest-refresh
++		 * mode at the requested resolution so the comp window pins the panel
++		 * to it via preferredDisplayModeId. 0 = keep "no preference".)
++		 *
++		 * Java prototype:
++		 * `public static int findPreferredDisplayModeId(@NonNull final Context context,
++		 *  int display, int width, int height, float refreshRate);`
++		 *
++		 * JNI signature: (Landroid/content/Context;IIIF)I
++		 *
++		 */
++		static int32_t
++		findPreferredDisplayModeId(android::content::Context const &context,
++		                           int32_t displayId,
++		                           int32_t width,
++		                           int32_t height,
++		                           float refreshRate);
++
+ 		/*!
+ 		 * Wrapper for the getSupportedRefreshRates static method
+ 		 *
+@@ -225,6 +245,7 @@ namespace org::freedesktop::monado::auxiliary {
+ 			jni::method_t getDisplayModeIdWidth;
+ 			jni::method_t getDisplayModeIdHeight;
+ 			jni::method_t findCv10DisplayId;
++			jni::method_t findPreferredDisplayModeId;
+ 
+ 			/*!
+ 			 * Singleton accessor
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
+index 7c72811..fc09a3d 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
+@@ -70,6 +70,18 @@ namespace org::freedesktop::monado::auxiliary {
+ 		return Meta::data().clazz().call<int32_t>(Meta::data().findCv10DisplayId, context.object());
+ 	}
+ 
++	inline int32_t
++	MonadoView::findPreferredDisplayModeId(const android::content::Context &context,
++	                                       int32_t displayId,
++	                                       int32_t width,
++	                                       int32_t height,
++	                                       float refreshRate)
++	{
++		return Meta::data().clazz().call<int32_t>(Meta::data().findPreferredDisplayModeId,
++		                                          context.object(), displayId, width, height,
++		                                          refreshRate);
++	}
++
+ 	inline std::vector<float>
+ 	MonadoView::getSupportedRefreshRates(android::content::Context const &context)
+ 	{
+diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
+index 7e735bf..7ee2ca3 100644
+--- a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
++++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
+@@ -301,6 +301,74 @@ public class MonadoView extends SurfaceView
+         return 0;
+     }
+ 
++    /**
++     * GlassTheater 批次③ T2 (DEV-XRCOMP-1): resolve the 1-based preferredDisplayModeId
++     * of the CV10 display's highest-refresh mode at the requested resolution.
++     *
++     * <p>The compositor window is created with preferredDisplayModeId=0 ("no
++     * preference"), so SurfaceFlinger keeps whatever mode the panel booted in —
++     * e.g. 3200x1600@70 — while monado paces at the nominal 90 Hz: the 62fps
++     * "mystery" (XR-VERIFY4 §3). Returning the 1-based index of the matching
++     * 90 Hz mode (android_custom_surface_async_start treats id&gt;0 as 0-based+1)
++     * makes WindowManager.LayoutParams.preferredDisplayModeId pin the panel to
++     * 90 Hz at window attach time, with no client cooperation needed.
++     *
++     * <p>Returns 0 when no CV10 display or no matching mode is found — the caller
++     * keeps its existing "no preference" behavior (zero regression when glasses
++     * are absent).
++     *
++     * @param context Display context used for looking for target window.
++     * @param display The display ID for which the mode ID is resolved.
++     * @param width Preferred mode physical width in pixels (0 = any).
++     * @param height Preferred mode physical height in pixels (0 = any).
++     * @param refreshRate Preferred mode refresh rate in Hz (0 = highest available).
++     * @return 1-based mode ID (0-based + 1) for preferredDisplayModeId, or 0.
++     */
++    @Keep
++    public static int findPreferredDisplayModeId(
++            @NonNull final Context context,
++            int display,
++            int width,
++            int height,
++            float refreshRate) {
++        DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
++        Display dp = dm.getDisplay(display);
++        if (dp == null) {
++            Log.w(TAG, "findPreferredDisplayModeId: display " + display + " not found");
++            return 0;
++        }
++        Display.Mode best = null;
++        for (Display.Mode mode : dp.getSupportedModes()) {
++            if (width != 0 && mode.getPhysicalWidth() != width) {
++                continue;
++            }
++            if (height != 0 && mode.getPhysicalHeight() != height) {
++                continue;
++            }
++            if (refreshRate > 0.0f && mode.getRefreshRate() != refreshRate) {
++                continue;
++            }
++            if (best == null || mode.getRefreshRate() > best.getRefreshRate()) {
++                best = mode;
++            }
++        }
++        if (best == null) {
++            Log.w(TAG, "findPreferredDisplayModeId: no matching mode on display " + display
++                            + " (w=" + width + " h=" + height + " rr=" + refreshRate + ")");
++            return 0;
++        }
++        Display.Mode[] modes = dp.getSupportedModes();
++        for (int i = 0; i < modes.length; i++) {
++            if (modes[i].getModeId() == best.getModeId()) {
++                Log.i(TAG, "findPreferredDisplayModeId: display " + display + " mode " + i
++                                + " " + best.getPhysicalWidth() + "x" + best.getPhysicalHeight()
++                                + "@" + best.getRefreshRate() + "Hz (1-based " + (i + 1) + ")");
++                return i + 1; // android_custom_surface_async_start treats id as 0-based + 1
++            }
++        }
++        return 0;
++    }
++
+     @Keep
+     public static float[] getSupportedRefreshRates(@NonNull Context context) {
+         WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index a8fbd01..23b5323 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -394,6 +394,18 @@ compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display
+ 		U_LOG_E("set_frame_rate error");
+ 	}
+ 	dlclose(android_handle);
++
++	// GlassTheater 批次③ T2 (DEV-XRCOMP-1): mirror the desktop branch — the
++	// Android path only asked SurfaceFlinger (ANativeWindow_setFrameRate) but
++	// never updated the compositor's own pacing interval, so a client honoring
++	// xrRequestDisplayRefreshRateFB kept being paced at the stale
++	// c->frame_interval_ns. Assume the change is immediate, same as desktop.
++	struct comp_compositor *c = comp_compositor(xc);
++	if (c != NULL && display_refresh_rate_hz > 0.0f) {
++		c->frame_interval_ns = (int64_t)(U_TIME_1S_IN_NS / display_refresh_rate_hz);
++		COMP_INFO(c, "request_display_refresh_rate: %.2f Hz -> frame interval %.3f ms",
++		          (double)display_refresh_rate_hz, (double)c->frame_interval_ns / 1000000.0);
++	}
+ #else
+ 	struct comp_compositor *c = comp_compositor(xc);
+ 	if (c->target && c->target->request_refresh_rate) {
+diff --git a/src/xrt/compositor/main/comp_window_android.c b/src/xrt/compositor/main/comp_window_android.c
+index 26bc767..01eefd0 100644
+--- a/src/xrt/compositor/main/comp_window_android.c
++++ b/src/xrt/compositor/main/comp_window_android.c
+@@ -105,12 +105,31 @@ _create_android_window(struct comp_window_android *cwa)
+ 		COMP_WARN(cwa->base.base.c,
+ 		          "CV10 display not found: falling back to default display 0 (no-glasses stand-in)");
+ 	}
++
++	// GlassTheater 批次③ T2 (DEV-XRCOMP-1): resolve the panel's highest-refresh
++	// mode at the comp window's resolution and pin it via preferredDisplayModeId.
++	// Upstream hardcodes 0 ("no preference"), so SurfaceFlinger keeps the boot
++	// mode (e.g. 3200x1600@70) while the nominal pacing is 90 Hz — the 62fps
++	// present2present histogram (XR-VERIFY4 §3). 0 resolution filter = use the
++	// xdev screen size; 0 result keeps the upstream no-preference behavior.
++	int32_t preferred_mode_id = android_custom_surface_find_preferred_display_mode_id(
++	    android_globals_get_vm(), android_globals_get_context(), display_id,
++	    (int32_t)cwa->base.base.c->xdev->hmd->screens[0].w_pixels,
++	    (int32_t)cwa->base.base.c->xdev->hmd->screens[0].h_pixels,
++	    1000.0f * 1000.0f * 1000.0f / (float)cwa->base.base.c->frame_interval_ns);
++	if (preferred_mode_id > 0) {
++		COMP_INFO(cwa->base.base.c,
++		          "CV10 display %d: pinning preferredDisplayModeId=%d (%.2f Hz nominal)",
++		          display_id, preferred_mode_id,
++		          1000.0 * 1000.0 * 1000.0 / (double)cwa->base.base.c->frame_interval_ns);
++	}
++
+ 	cwa->custom_surface = android_custom_surface_async_start( //
+ 	    android_globals_get_vm(),                             // vm
+ 	    android_globals_get_context(),                        // context
+ 	    display_id,                                           // display_id (dynamic, CV10 first)
+ 	    WINDOW_TITLE,                                         // title in dumpsys
+-	    0);                                                   // preferred_display_mode_id
++	    preferred_mode_id);                                   // 批次③ T2: pin 90Hz mode (0 = upstream fallback)
+ 
+ 	if (cwa->custom_surface == NULL) {
+ 		COMP_ERROR(cwa->base.base.c,
+diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
+index 0a6bde9..fa4c56f 100644
+--- a/src/xrt/drivers/android/cv10_hmd.c
++++ b/src/xrt/drivers/android/cv10_hmd.c
+@@ -79,6 +79,76 @@ DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
+ #define CV10_DEF_SCREEN_TO_LENS_METERS 0.042f
+ #define CV10_DEF_TRAY_TO_LENS_METERS 0.035f
+ 
++/*
++ * GlassTheater 批次③ (DEV-XRCOMP-1, T1): CV10 per-eye rotation compensation.
++ *
++ * 缺陷 (XR-VERIFY4 §2, PM 已实锤): CV10 面板两半区反向 90° 安装 (左半区内容
++ * 需 +90° 预旋转、右半区 -90°, SBS-B 镜下定案)。comp 直出路线 (hello_xr 等
++ * OpenXR 客户端) 无补偿 → 双眼画面被物理转 ∓90°, 世界锚定物左右眼反向移动。
++ *
++ * mesh pos 坐标语义 (读码出处, src/xrt/auxiliary/util/u_distortion_mesh.c
++ * run_func @ Monado a6d31c6):
++ *   - pos = (u*2-1, v*2-1), u/v 对**每个 view 独立**从 0..1 遍历 (每眼各自的
++ *     r/c 双层循环)。所以 pos 是"该眼自己的 [-1,1] 四边形"坐标, 不是整屏切线
++ *     空间 —— 该眼半区中心就在 pos=(0,0), 无需任务书预估的 (0.25,0.5)/(0.75,0.5)
++ *     整屏归一化中心 (那是把 u/v 误读为整屏口径; u_distortion_cardboard_calculate
++ *     把 viewport/display 按眼切半, mesh 生成又逐眼独立归一化)。
++ *   - uv 三通道 (xrt_uv_triplet) 是采样坐标, 与 pos 完全解耦; 只旋转 pos、
++ *     不动 uv ⇒ 贴图内容不变, 只有半区四边形顶点被转。
++ *   - Cardboard 每眼 mesh 为正方形 (texture.size = 2*tan(half) 方形), 90°
++ *     旋转自映射, 半区边界不越界。
++ *   - 下游唯一消费点: mesh.vert 的 gl_Position = rot * in_pos_ruv.xy, 其中
++ *     rot 来自 calc_vertex_rot_data (comp_renderer.c) 即 views[i].rot
++ *     (u_device.c 初始化为 ident)。因此"旋 pos"与"旋 views[i].rot"数学上等价
++ *     且共享同一条 UBO (comp_render_gfx.c crg_distortion_common → vertex_rot);
++ *     本批按任务书首选, 旋 pos (驱动侧自包含, 不触碰 comp)。
++ *
++ * 旋钮: CV10_EYE_ROT 三态 (0=逐位现状, 1=eye0+90°/eye1-90°, 2=反向), 挂
++ * cfg_sig 惰性 rebuild 机制 (同 p3b 模式), 镜下 A/B 无需重烧。符号 (顺/逆)
++ * 与 y 轴语义耦合的争议靠 A/B 一次定案, 不做纸面预判。
++ */
++#define CV10_EYE_ROT_DEFAULT 0
++
++/*!
++ * Rotate one eye's mesh vertices around the eye's own center (pos origin)
++ * by +90° (cw) or -90° (ccw), leaving uv untouched.
++ *
++ * mesh vertex layout (run_func): view 0 vertices first, then view 1; each
++ * vertex is stride floats with pos at offset 0..1 and uv triplets after.
++ */
++static void
++cv10_rotate_mesh_pos(struct cv10_hmd *d)
++{
++	if (d->cfg_eye_rot == 0) {
++		return; // 零回归红线: 0 时零写操作, 与既有行为逐位一致
++	}
++
++	struct xrt_hmd_parts *parts = d->base.hmd;
++	const uint32_t view_count = parts->view_count;
++	float *verts = parts->distortion.mesh.vertices;
++	const int stride_f = (int)(parts->distortion.mesh.stride / sizeof(float));
++	const uint32_t vertex_count = parts->distortion.mesh.vertex_count;
++	const uint32_t per_view = vertex_count / view_count;
++
++	for (uint32_t view = 0; view < view_count; ++view) {
++		// mode 1: eye0 +90° / eye1 -90°;  mode 2: mirror image.
++		const float a = (d->cfg_eye_rot == 1) == (view == 0) ? 1.0f : -1.0f;
++		float *base = verts + (size_t)view * per_view * stride_f;
++		for (uint32_t vi = 0; vi < per_view; ++vi) {
++			float *pos = base + (size_t)vi * stride_f;
++			// ±90° rotation about (0,0): (x,y) -> (±-y, ±x). Determined by
++			// under-the-lens A/B; both signs covered by the knob.
++			const float x = pos[0];
++			const float y = pos[1];
++			pos[0] = -a * y;
++			pos[1] = a * x;
++		}
++	}
++
++	CV10_INFO(d, "eye-rot applied: mode=%d (eye0 %+d90, eye1 %+d90)", (int)d->cfg_eye_rot,
++	          d->cfg_eye_rot == 1 ? +1 : -1, d->cfg_eye_rot == 1 ? -1 : +1);
++}
++
+ /*!
+  * A single received head pose sample.
+  */
+@@ -123,6 +193,7 @@ struct cv10_hmd
+ 	float cfg_screen_to_lens_meters;
+ 	float cfg_tray_to_lens_meters;
+ 	int32_t cfg_vertical_alignment;     //!< enum u_cardboard_vertical_alignment
++	int32_t cfg_eye_rot;                //!< 0=off(现状), 1=eye0+90/eye1-90, 2=eye0-90/eye1+90
+ 	uint32_t cfg_sig;                   //!< signature of cfg_* at last rebuild (A/B dirty check)
+ 	uint32_t frames;
+ 	uint32_t dropped;
+@@ -365,6 +436,14 @@ cv10_rebuild_distortion(struct cv10_hmd *d)
+ 	d->base.compute_distortion = cv10_hmd_compute_distortion;
+ 	u_distortion_mesh_fill_in_compute(&d->base);
+ 
++	// GlassTheater 批次③ T1 (DEV-XRCOMP-1): per-eye rotation compensation.
++	// u_distortion_mesh_fill_in_compute regenerates vertices from scratch each
++	// call (run_func callocs a fresh verts array and overwrites the pointer), so
++	// re-applying the rotation here is idempotent-by-regeneration: mode 0 writes
++	// nothing (bit-exact legacy behavior), other modes rewrite pos from the
++	// freshly generated (unrotated) values, never accumulating.
++	cv10_rotate_mesh_pos(d);
++
+ 	CV10_INFO(d,
+ 	          "cardboard geometry: %ux%u px %.4fx%.4f m | per-eye half-FOV %.2f deg | "
+ 	          "inter-lens %.1f mm | screen-to-lens %.1f mm | tray-to-lens %.1f mm | valign %d",
+@@ -391,6 +470,7 @@ cv10_knob_sig(struct cv10_hmd *d)
+ 		memcpy(&b, &f[i], sizeof(b)); // bit pattern: exact, no float compare warnings
+ 		sig = sig * 16777619u ^ b;
+ 	}
++	sig = sig * 16777619u ^ (uint32_t)d->cfg_eye_rot; // 批次③: eye-rot 旋钮入签名, 镜下 A/B 触发 rebuild
+ 	return sig * 16777619u ^ (uint32_t)d->cfg_vertical_alignment;
+ }
+ 
+@@ -450,6 +530,7 @@ cv10_hmd_create(void)
+ 	d->cfg_screen_to_lens_meters = CV10_DEF_SCREEN_TO_LENS_METERS;
+ 	d->cfg_tray_to_lens_meters = CV10_DEF_TRAY_TO_LENS_METERS;
+ 	d->cfg_vertical_alignment = (int32_t)U_CARDBOARD_VERTICAL_ALIGNMENT_CENTER;
++	d->cfg_eye_rot = CV10_EYE_ROT_DEFAULT; // 批次③ T1: 默认 0 = 逐位现状 (零回归)
+ 	d->cfg_sig = 0; // force the first maybe_rebuild to be a no-op after create()'s explicit call
+ 
+ 	d->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / 90.0f); // CV10 90Hz 定案(P1B §11)
+@@ -496,6 +577,9 @@ cv10_hmd_create(void)
+ 	u_var_add_f32(d, &d->cfg_screen_to_lens_meters, "cfg screen-to-lens (m)");
+ 	u_var_add_f32(d, &d->cfg_tray_to_lens_meters, "cfg tray-to-lens (m)");
+ 	u_var_add_i32(d, &d->cfg_vertical_alignment, "cfg vertical alignment (0=bot,1=cen,2=top)");
++	// 批次③ T1: per-eye 旋转旋钮 (0=现状/1=eye0+90,eye1-90/2=反向), 改动经
++	// cfg_sig 惰性 rebuild 生效 — 镜下 A/B 无需重烧。
++	u_var_add_i32(d, &d->cfg_eye_rot, "cfg eye rot (0=off,1=e0+90/e1-90,2=e0-90/e1+90)");
+ 
+ 	CV10_INFO(d, "created; listening 127.0.0.1:42430 (head 'I' ver=1, 32B)");
+ 
