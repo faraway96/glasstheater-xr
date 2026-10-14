@@ -285,10 +285,10 @@ index 26bc767..01eefd0 100644
  	if (cwa->custom_surface == NULL) {
  		COMP_ERROR(cwa->base.base.c,
 diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
-index 0a6bde9..fa4c56f 100644
+index 0a6bde9..8246928 100644
 --- a/src/xrt/drivers/android/cv10_hmd.c
 +++ b/src/xrt/drivers/android/cv10_hmd.c
-@@ -79,6 +79,76 @@ DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
+@@ -79,6 +79,36 @@ DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
  #define CV10_DEF_SCREEN_TO_LENS_METERS 0.042f
  #define CV10_DEF_TRAY_TO_LENS_METERS 0.035f
  
@@ -322,12 +322,29 @@ index 0a6bde9..fa4c56f 100644
 + */
 +#define CV10_EYE_ROT_DEFAULT 0
 +
+ /*!
+  * A single received head pose sample.
+  */
+@@ -123,6 +153,7 @@ struct cv10_hmd
+ 	float cfg_screen_to_lens_meters;
+ 	float cfg_tray_to_lens_meters;
+ 	int32_t cfg_vertical_alignment;     //!< enum u_cardboard_vertical_alignment
++	int32_t cfg_eye_rot;                //!< 0=off(现状), 1=eye0+90/eye1-90, 2=eye0-90/eye1+90
+ 	uint32_t cfg_sig;                   //!< signature of cfg_* at last rebuild (A/B dirty check)
+ 	uint32_t frames;
+ 	uint32_t dropped;
+@@ -136,6 +167,48 @@ cv10_hmd(struct xrt_device *xdev)
+ 	return (struct cv10_hmd *)xdev;
+ }
+ 
 +/*!
-+ * Rotate one eye's mesh vertices around the eye's own center (pos origin)
-+ * by +90° (cw) or -90° (ccw), leaving uv untouched.
++ * GlassTheater 批次③ T1 (DEV-XRCOMP-1): rotate one eye's mesh vertices
++ * around the eye's own center (pos origin) by +90° or -90°, leaving uv
++ * untouched.
 + *
 + * mesh vertex layout (run_func): view 0 vertices first, then view 1; each
 + * vertex is stride floats with pos at offset 0..1 and uv triplets after.
++ * NOTE: defined after struct cv10_hmd (needs the complete type).
 + */
 +static void
 +cv10_rotate_mesh_pos(struct cv10_hmd *d)
@@ -362,18 +379,10 @@ index 0a6bde9..fa4c56f 100644
 +	          d->cfg_eye_rot == 1 ? +1 : -1, d->cfg_eye_rot == 1 ? -1 : +1);
 +}
 +
+ //! @private @memberof cv10_hmd
  /*!
-  * A single received head pose sample.
-  */
-@@ -123,6 +193,7 @@ struct cv10_hmd
- 	float cfg_screen_to_lens_meters;
- 	float cfg_tray_to_lens_meters;
- 	int32_t cfg_vertical_alignment;     //!< enum u_cardboard_vertical_alignment
-+	int32_t cfg_eye_rot;                //!< 0=off(现状), 1=eye0+90/eye1-90, 2=eye0-90/eye1+90
- 	uint32_t cfg_sig;                   //!< signature of cfg_* at last rebuild (A/B dirty check)
- 	uint32_t frames;
- 	uint32_t dropped;
-@@ -365,6 +436,14 @@ cv10_rebuild_distortion(struct cv10_hmd *d)
+  * Cardboard V1 distortion for one view: bridges the xrt_device view-based
+@@ -365,6 +438,14 @@ cv10_rebuild_distortion(struct cv10_hmd *d)
  	d->base.compute_distortion = cv10_hmd_compute_distortion;
  	u_distortion_mesh_fill_in_compute(&d->base);
  
@@ -388,7 +397,7 @@ index 0a6bde9..fa4c56f 100644
  	CV10_INFO(d,
  	          "cardboard geometry: %ux%u px %.4fx%.4f m | per-eye half-FOV %.2f deg | "
  	          "inter-lens %.1f mm | screen-to-lens %.1f mm | tray-to-lens %.1f mm | valign %d",
-@@ -391,6 +470,7 @@ cv10_knob_sig(struct cv10_hmd *d)
+@@ -391,6 +472,7 @@ cv10_knob_sig(struct cv10_hmd *d)
  		memcpy(&b, &f[i], sizeof(b)); // bit pattern: exact, no float compare warnings
  		sig = sig * 16777619u ^ b;
  	}
@@ -396,7 +405,7 @@ index 0a6bde9..fa4c56f 100644
  	return sig * 16777619u ^ (uint32_t)d->cfg_vertical_alignment;
  }
  
-@@ -450,6 +530,7 @@ cv10_hmd_create(void)
+@@ -450,6 +532,7 @@ cv10_hmd_create(void)
  	d->cfg_screen_to_lens_meters = CV10_DEF_SCREEN_TO_LENS_METERS;
  	d->cfg_tray_to_lens_meters = CV10_DEF_TRAY_TO_LENS_METERS;
  	d->cfg_vertical_alignment = (int32_t)U_CARDBOARD_VERTICAL_ALIGNMENT_CENTER;
@@ -404,7 +413,7 @@ index 0a6bde9..fa4c56f 100644
  	d->cfg_sig = 0; // force the first maybe_rebuild to be a no-op after create()'s explicit call
  
  	d->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / 90.0f); // CV10 90Hz 定案(P1B §11)
-@@ -496,6 +577,9 @@ cv10_hmd_create(void)
+@@ -496,6 +579,9 @@ cv10_hmd_create(void)
  	u_var_add_f32(d, &d->cfg_screen_to_lens_meters, "cfg screen-to-lens (m)");
  	u_var_add_f32(d, &d->cfg_tray_to_lens_meters, "cfg tray-to-lens (m)");
  	u_var_add_i32(d, &d->cfg_vertical_alignment, "cfg vertical alignment (0=bot,1=cen,2=top)");
