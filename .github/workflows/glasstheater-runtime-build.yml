@@ -44,7 +44,14 @@ on:
       - "xr/**"
       - ".github/workflows/glasstheater-runtime-build.yml"
 
+permissions:
+  contents: write        # Release 上传需要(artifacts 有配额限制, Release 资产单独额度)
+
 env:
+  # Release 承载产物: 每次 run 建/复用同名 tag, 资产覆盖更新。
+  # 用 Release 而非 artifact 的原因: artifact 受 ~500MB 账号级配额限制,
+  # 本仓单次产物 ~140MB, 两三次就爆; Release 资产不占该配额。
+  RELEASE_TAG: runtime-latest
   MONADO_COMMIT: a6d31c6c1ce5ab54c6a897328f963571a757e4e7
   MONADO_REPO: https://gitlab.freedesktop.org/monado/monado.git
   NDK_VERSION: "27.0.12077973"
@@ -203,23 +210,33 @@ jobs:
           test -n "$(find monado/src/xrt/targets/openxr_android/build/outputs/apk -name '*.apk')" \
             || { echo "NO APK PRODUCED"; exit 1; }
 
-      - name: 上传 outOfProcess debug(主力,P1b 直装)
-        uses: actions/upload-artifact@v4
-        with:
-          name: glasstheater-runtime-outofprocess-debug
-          path: monado/src/xrt/targets/openxr_android/build/outputs/apk/outOfProcess/debug/*.apk
+      # Release 承载(不占 artifact 配额)。先建/复用 tag, 再以固定资产名覆盖上传,
+      # 这样每次 run 后下载地址稳定: .../releases/download/runtime-latest/<asset>
+      - name: 确保 Release 存在(复用 RELEASE_TAG)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "release $RELEASE_TAG 已存在, 复用"
+          else
+            gh release create "$RELEASE_TAG"               --title "GlassTheater Runtime (latest)"               --notes "自动发布: 由 workflow 每次成功构建覆盖更新。commit=$(git rev-parse --short HEAD)"               --prerelease
+          fi
 
-      - name: 上传 inProcess debug(调试用)
-        uses: actions/upload-artifact@v4
-        with:
-          name: glasstheater-runtime-inprocess-debug
-          path: monado/src/xrt/targets/openxr_android/build/outputs/apk/inProcess/debug/*.apk
-
-      - name: 上传 outOfProcess release(未签名)
-        uses: actions/upload-artifact@v4
-        with:
-          name: glasstheater-runtime-outofprocess-release-unsigned
-          path: monado/src/xrt/targets/openxr_android/build/outputs/apk/outOfProcess/release/*.apk
+      - name: 发布产物到 Release(outOfProcess debug = 主力包)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          D=monado/src/xrt/targets/openxr_android/build/outputs/apk
+          # 固定资产名(去掉 Gradle 的 flavor 前缀, 便于脚本直接下载)
+          cp "$D/outOfProcess/debug/"*.apk            runtime-outofprocess-debug.apk
+          cp "$D/inProcess/debug/"*.apk               runtime-inprocess-debug.apk
+          cp "$D/outOfProcess/release/"*.apk          runtime-outofprocess-release-unsigned.apk
+          ls -la runtime-*.apk
+          gh release upload "$RELEASE_TAG" runtime-outofprocess-debug.apk \
+            runtime-inprocess-debug.apk runtime-outofprocess-release-unsigned.apk --clobber
+          echo "✔ 已发布到 https://github.com/${{ github.repository }}/releases/tag/$RELEASE_TAG"
 
   hello-gt:
     # P1a→P2 测试客户端(EXP-08 续作):自写最小 OpenXR 客户端 hello_gt.c
@@ -331,11 +348,17 @@ jobs:
           "$BT/apksigner" verify hello-gt-debug.apk
           ls -la hello-gt-debug.apk
 
-      - name: 上传 hello-gt-debug(P1 正式客户端)
-        uses: actions/upload-artifact@v4
-        with:
-          name: hello-gt-debug
-          path: hello-gt-debug.apk
+      - name: 发布 hello-gt-debug 到 Release(P1 正式客户端)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then :; else
+            gh release create "$RELEASE_TAG" --title "GlassTheater Runtime (latest)" \
+              --notes "自动发布: 由 workflow 每次成功构建覆盖更新。" --prerelease
+          fi
+          gh release upload "$RELEASE_TAG" hello-gt-debug.apk --clobber
+          echo "✔ hello-gt-debug 已发布"
 
   helloxr:
     # 实验性(降优先级,EXP-08 续作次任务):Khronos 官方 hello_xr 作"第三方应用替身"。
@@ -372,9 +395,17 @@ jobs:
         run: |
           ./gradlew --no-daemon --stacktrace assembleDebug
 
-      - name: 上传 hello_xr APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: khronos-hello-xr-debug
-          path: openxr-sdk/src/tests/hello_xr/build/outputs/apk/**/*.apk
-          if-no-files-found: warn
+      - name: 发布 hello_xr 到 Release(实验)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK=$(find openxr-sdk/src/tests/hello_xr/build/outputs/apk -name '*.apk' 2>/dev/null | head -1 || true)
+          if [ -z "$APK" ]; then echo "无 hello_xr APK, 跳过"; exit 0; fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then :; else
+            gh release create "$RELEASE_TAG" --title "GlassTheater Runtime (latest)" \
+              --notes "自动发布: 由 workflow 每次成功构建覆盖更新。" --prerelease
+          fi
+          cp "$APK" khronos-hello-xr-debug.apk
+          gh release upload "$RELEASE_TAG" khronos-hello-xr-debug.apk --clobber
+          echo "✔ hello_xr 已发布"
