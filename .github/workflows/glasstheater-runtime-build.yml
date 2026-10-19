@@ -193,6 +193,13 @@ jobs:
           ! grep -n "cv10_rotate_mesh_pos" monado/src/xrt/drivers/android/cv10_hmd.c
           ! grep -n "cv10_rotate_mesh_pos(d);" monado/src/xrt/compositor/main/comp_window_android.c
 
+      - name: 应用 GlassTheater P9 patch(Kotlin 参数断言禁用, 修 R8 混淆第三方 app 崩溃)
+        run: |
+          git -C monado apply --check ../xr/patch/monado-glasstheater-p9.patch
+          git -C monado apply ../xr/patch/monado-glasstheater-p9.patch
+          # 断言: freeCompilerArgs 已加 -Xno-param-assertions(修 Wolvic NoSuchMethodError)
+          grep -n "Xno-param-assertions" monado/src/xrt/targets/openxr_android/build.gradle
+
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
         run: |
