@@ -2,7 +2,7 @@ diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_h
 index b60db83..0a6bde9 100644
 --- a/src/xrt/drivers/android/cv10_hmd.c
 +++ b/src/xrt/drivers/android/cv10_hmd.c
-@@ -44,6 +44,41 @@ DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
+@@ -44,6 +44,43 @@ DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
  //! Socket receive timeout so the thread can observe stop requests.
  #define CV10_RECV_TIMEOUT_MS 100
  
@@ -30,10 +30,12 @@ index b60db83..0a6bde9 100644
 + */
 +#define CV10_DEF_W_PIXELS 3200
 +#define CV10_DEF_H_PIXELS 1600
-+//! Per-eye half-FOV in radians. Whole-screen pair is 75.4x37.7 mm over a 37.7 mm side
-+//! panel; the geometry-implied per-eye half-angle is atan(0.4488) ~ 24.2 deg and the
-+//! public spec is 50-60 deg whole-FOV, so 27.5 deg (55 deg whole) is the tuned default.
-+#define CV10_DEF_ANGLE_DEG 27.5f
++//! Per-eye half-FOV. CV10 AUTHORITATIVE VALUE = 23.75 deg (full 47.5 deg), reverse-solved
++//! from the captured libvrsdk projection: projM[0]==projM[5]==2.272673 => 2*atan(1/2.272673).
++//! tan(half)=0.4400. The former 27.5 deg was a guess ("public spec 50-60 deg, take middle")
++//! and made the XR FoV 18.3% wider than the shell, so content looked 15.5% smaller.
++//! Evidence: docs/眼镜硬件既定事实-可移植参数.md section 1.6 (zero free parameters).
++#define CV10_DEF_ANGLE_DEG 23.75f
 +#define CV10_DEF_W_METERS 0.0754f
 +#define CV10_DEF_H_METERS 0.0377f
 +//! CV10 nominal inter-pupillary/lens distance (Huawei VR Glass ~63 mm).

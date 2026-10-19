@@ -168,6 +168,26 @@ jobs:
           grep -n "findPreferredDisplayModeId" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
           grep -n "findPreferredDisplayModeId" monado/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
 
+      - name: 应用 GlassTheater P8 patch(CV10 原生畸变, 替换 Cardboard V1)
+        run: |
+          git -C monado apply --check ../xr/patch/monado-glasstheater-p8.patch
+          git -C monado apply ../xr/patch/monado-glasstheater-p8.patch
+          # 断言①: 原生畸变替换 cardboard, 三通道色散在位
+          grep -n "CV10 native distortion" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "cv10_disp(r2, 0)" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "cv10_disp(r2, 2)" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "cv10_mov_project" monado/src/xrt/drivers/android/cv10_hmd.c
+          # 断言②: 旧 cardboard 采样调用已移除
+          ! grep -n "u_compute_distortion_cardboard(&d->cardboard.values\[view\], u, v, result)" monado/src/xrt/drivers/android/cv10_hmd.c
+          # 断言③: 实测常数在位(与壳侧 Cv10GridUv 同源)
+          grep -n "#define CV10_P34 0.0594f" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "#define CV10_B 0.032f" monado/src/xrt/drivers/android/cv10_hmd.c
+          # 断言④: 面板方向走 Monado 标准通道 views[].rot(不是手转网格顶点)
+          grep -n "u_device_rotation_right" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n "u_device_rotation_left" monado/src/xrt/drivers/android/cv10_hmd.c
+          ! grep -n "cv10_rotate_mesh_pos" monado/src/xrt/drivers/android/cv10_hmd.c
+          ! grep -n "cv10_rotate_mesh_pos(d);" monado/src/xrt/compositor/main/comp_window_android.c
+
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
         run: |
