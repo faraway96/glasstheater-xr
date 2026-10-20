@@ -78,6 +78,7 @@ typedef struct Engine {
 	GLuint ibo;
 	GLuint line_vbo;   /* XR-P2FIX10: 判定标尺线框顶点(GL_LINES) */
 	GLint line_count;  /* XR-P2FIX10: 线框顶点总数 */
+	bool logged_fov;   /* XR-P2FIX10: FOV/IPD 只打一次 */
 	float angle;
 } Engine;
 
@@ -193,9 +194,17 @@ compile_shader(GLenum type, const char *src)
 	GLint ok = 0;
 	glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
 	if (!ok) {
+		/* XR-P2FIX11: infoLog 为空时把 GL 错误码和源码也打出来 —— "shader compile: |"
+		 * 这种空报错此前完全无法定位(真因是无当前上下文)。 */
 		char log[512];
-		glGetShaderInfoLog(s, sizeof(log), NULL, log);
-		LOGE("shader compile: %s", log);
+		GLsizei len = 0;
+		glGetShaderInfoLog(s, sizeof(log), &len, log);
+		if (len <= 0) {
+			log[0] = '\0';
+		}
+		LOGE("shader compile FAILED (type=0x%x, err=0x%x, logLen=%d): %s", (unsigned)type,
+		     glGetError(), (int)len, log);
+		LOGE("shader src: %s", src);
 	}
 	return s;
 }
@@ -223,6 +232,20 @@ init_gl(Engine *e)
 	e->u_mvp = glGetUniformLocation(e->program, "u_mvp");
 	e->a_pos = glGetAttribLocation(e->program, "a_pos");
 	e->a_color = glGetAttribLocation(e->program, "a_color");
+	{
+		GLint linked = 0;
+		glGetProgramiv(e->program, GL_LINK_STATUS, &linked);
+		if (!linked) {
+			char plog[512];
+			GLsizei plen = 0;
+			glGetProgramInfoLog(e->program, sizeof(plog), &plen, plog);
+			LOGE("program link FAILED (err=0x%x, logLen=%d): %s", glGetError(), (int)plen,
+			     plen > 0 ? plog : "(empty)");
+		} else {
+			LOGI("program linked ok (attrib pos=%d col=%d, u_mvp=%d)", (int)e->a_pos,
+			     (int)e->a_color, (int)e->u_mvp);
+		}
+	}
 
 	glGenBuffers(1, &e->vbo);
 	glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
@@ -357,20 +380,43 @@ init_xr(Engine *e)
 	req.type = XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR;
 	XR_CHECK(get_req(e->instance, e->system_id, &req), "GetOpenGLESGraphicsRequirements");
 
-	/* EGL surfaceless(Adreno 支持);pbuffer 回退为 P1b 备忘 */
+	/* EGL surfaceless(Adreno 支持)。
+	 * XR-P2FIX11(黑屏真根因): 这里从来只 createContext 却**从未 eglMakeCurrent** ——
+	 * 于是 init_gl() 里所有 GL 调用(glCompileShader/glGenBuffers)都在"没有当前上下文"
+	 * 的状态下执行, 全部静默失败: 实测 logcat `shader compile: |`(infoLog 为空是典型的
+	 * "无当前上下文"症状), cube 与标尺都画不出, 眼镜屏只剩全黑。
+	 * 修法: createContext 后立刻 eglMakeCurrent(surfaceless 用 EGL_NO_SURFACE,
+	 * 渲染目标由 XR swapchain 的 FBO 提供, 不需要窗口 surface)。 */
 	e->egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-	eglInitialize(e->egl_display, NULL, NULL);
-	const EGLint cfg_attrs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
+	if (!eglInitialize(e->egl_display, NULL, NULL)) {
+		LOGE("eglInitialize failed: 0x%x", eglGetError());
+		return XR_ERROR_INITIALIZATION_FAILED;
+	}
+	const EGLint cfg_attrs[] = {
+	    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+	    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+	    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+	    EGL_NONE};
 	EGLConfig cfg;
 	EGLint n = 0;
-	eglChooseConfig(e->egl_display, cfg_attrs, &cfg, 1, &n);
+	if (!eglChooseConfig(e->egl_display, cfg_attrs, &cfg, 1, &n) || n < 1) {
+		LOGE("eglChooseConfig failed: n=%d err=0x%x", n, eglGetError());
+		return XR_ERROR_INITIALIZATION_FAILED;
+	}
 	e->egl_config = cfg;
 	const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
 	e->egl_context = eglCreateContext(e->egl_display, cfg, EGL_NO_CONTEXT, ctx_attrs);
 	if (e->egl_context == EGL_NO_CONTEXT) {
-		LOGE("eglCreateContext failed");
+		LOGE("eglCreateContext failed: 0x%x", eglGetError());
 		return XR_ERROR_INITIALIZATION_FAILED;
 	}
+	/* ★核心修复: 让上下文成为当前上下文, 否则后续 GL 调用全部无效。 */
+	if (!eglMakeCurrent(e->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, e->egl_context)) {
+		LOGE("eglMakeCurrent failed: 0x%x", eglGetError());
+		return XR_ERROR_INITIALIZATION_FAILED;
+	}
+	LOGI("egl ready: %s | %s | GL_VERSION=%s", eglQueryString(e->egl_display, EGL_VENDOR),
+	     eglQueryString(e->egl_display, EGL_VERSION), (const char *)glGetString(GL_VERSION));
 	/* 与 runtime 要求的 GLES 版本比对 */
 	if ((uint64_t)req.maxApiVersionSupported < XR_MAKE_VERSION(3, 0, 0)) {
 		LOGE("runtime GLES max version too low: %lld", (long long)req.maxApiVersionSupported);
@@ -552,6 +598,25 @@ frame_loop(Engine *e)
 		uint32_t located = 0;
 		XR_CHECK(xrLocateViews(e->session, &vli, &view_state, 2, &located, xr_views),
 		         "xrLocateViews");
+		/* XR-P2FIX10: 只打一次 runtime 报告的单眼 FOV —— "画面大小/距离"的唯一决定量。
+		 * 期望 CV10: 半角 23.75°(0.4145 rad), 全视场 47.5°。若明显偏离, 画面就会偏大/偏小。 */
+		if (!e->logged_fov && located > 0) {
+			const float R2D = 57.29578f;
+			LOGI("runtime FOV(eye0 rad): L=%.4f R=%.4f U=%.4f D=%.4f | deg: L=%.2f R=%.2f "
+			     "U=%.2f D=%.2f | 全视场 H=%.2f V=%.2f",
+			     xr_views[0].fov.angleLeft, xr_views[0].fov.angleRight, xr_views[0].fov.angleUp,
+			     xr_views[0].fov.angleDown, xr_views[0].fov.angleLeft * R2D,
+			     xr_views[0].fov.angleRight * R2D, xr_views[0].fov.angleUp * R2D,
+			     xr_views[0].fov.angleDown * R2D,
+			     (xr_views[0].fov.angleRight - xr_views[0].fov.angleLeft) * R2D,
+			     (xr_views[0].fov.angleUp - xr_views[0].fov.angleDown) * R2D);
+			LOGI("eye0 pos=(%.4f,%.4f,%.4f)  eye1 pos=(%.4f,%.4f,%.4f)  IPD=%.1f mm",
+			     xr_views[0].pose.position.x, xr_views[0].pose.position.y,
+			     xr_views[0].pose.position.z, xr_views[1].pose.position.x,
+			     xr_views[1].pose.position.y, xr_views[1].pose.position.z,
+			     fabsf(xr_views[0].pose.position.x - xr_views[1].pose.position.x) * 1000.0f);
+			e->logged_fov = true;
+		}
 		for (uint32_t eye = 0; eye < 2 && eye < located; eye++) {
 			layer_views[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
 			layer_views[eye].pose = xr_views[eye].pose;
