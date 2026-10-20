@@ -11,7 +11,7 @@ index adb8fd3..84a1d8a 100644
  		)
  	target_link_libraries(
 diff --git a/src/xrt/drivers/android/android_prober.c b/src/xrt/drivers/android/android_prober.c
-index 12e6b70..c645598 100644
+index 12e6b70..0e7f055 100644
 --- a/src/xrt/drivers/android/android_prober.c
 +++ b/src/xrt/drivers/android/android_prober.c
 @@ -20,6 +20,7 @@
@@ -22,17 +22,19 @@ index 12e6b70..c645598 100644
  
  
  
-@@ -76,6 +77,19 @@ android_prober_autoprobe(struct xrt_auto_prober *xap,
+@@ -76,6 +77,21 @@ android_prober_autoprobe(struct xrt_auto_prober *xap,
  	struct xrt_device *cv10 = cv10_hmd_create();
  	if (cv10 != NULL) {
  		out_xdevs[0] = cv10;
 +
 +		// GlassTheater P10: the 3DoF remote rides along with the CV10 HMD. It is
-+		// a separate xrt_device with XRT_DEVICE_TYPE_GENERIC_CONTROLLER, so the
-+		// OpenXR state tracker exposes it as /user/hand/right against the
-+		// khr/generic_controller profile. Deliberately not gated on the HMD's
-+		// success below: a remote without a display would still be pointless,
-+		// but returning it here keeps the pair together and costs nothing.
++		// a separate xrt_device with XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER, so
++		// the OpenXR state tracker exposes it as /user/hand/right against the
++		// htc/vive_controller profile (see the BINDING PROFILE comment in
++		// cv10_ctrl.c for why that profile and not khr/generic_controller).
++		// Deliberately not gated on the HMD's success below: a remote without a
++		// display would still be pointless, but returning it here keeps the pair
++		// together and costs nothing.
 +		struct xrt_device *ctrl = cv10_ctrl_create();
 +		if (ctrl != NULL) {
 +			out_xdevs[1] = ctrl;
@@ -44,10 +46,10 @@ index 12e6b70..c645598 100644
  	struct android_device *dd = android_device_create();
 diff --git a/src/xrt/drivers/android/cv10_ctrl.c b/src/xrt/drivers/android/cv10_ctrl.c
 new file mode 100644
-index 0000000..c1f8b83
+index 0000000..1e5962d
 --- /dev/null
 +++ b/src/xrt/drivers/android/cv10_ctrl.c
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,563 @@
 +// Copyright 2026, GlassTheater Project.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
@@ -62,8 +64,8 @@ index 0000000..c1f8b83
 + * 127.0.0.1:42431, and everything below happens in C:
 + *
 + *     'R' 20-byte raw frame  ->  cv10_ctrl_fusion  ->  unit quaternion
-+ *                            ->  XRT_INPUT_GENERIC_AIM_POSE / GRIP_POSE
-+ *     button mask / touch    ->  XRT_INPUT_GENERIC_PRIMARY_CLICK etc.
++ *                            ->  XRT_INPUT_VIVE_AIM_POSE / VIVE_GRIP_POSE
++ *     button mask / touch    ->  XRT_INPUT_VIVE_* (see BINDING PROFILE)
 + *
 + * The shell deliberately does no parsing: accel and magnetometer raw counts are
 + * what the fusion needs, and keeping the maths in C means the algorithm can be
@@ -83,6 +85,8 @@ index 0000000..c1f8b83
 + * frame as-is and validates it structurally instead of by magic:
 + *
 + *   [0]      button mask, high bits must be 0xC0
++ *            bit0 trigger | bit1 touchpad press | bit2 vol- | bit3 vol+
++ *            bit4 home    | bit5 back
 + *   [1]      magnetometer helper axis
 + *   [2..7]   accelerometer xyz, int16 LE  (1 g ~= 32650 counts)
 + *   [8..13]  magnetometer xyz, int16 LE
@@ -97,11 +101,51 @@ index 0000000..c1f8b83
 + *
 + * BINDING PROFILE
 + * ---------------
-+ * Registered as XRT_DEVICE_GENERIC_CONTROLLER, which Monado already maps to the
-+ * standard /interaction_profiles/khr/generic_controller profile (see
-+ * bindings.json), so no new OpenXR profile had to be invented. Wolvic and other
-+ * apps that understand KHR_generic_controller get aim pose and a primary click
-+ * for free.
++ * This device claims two profiles:
++ *
++ *   1. /interaction_profiles/htc/vive_controller  (primary)
++ *   2. /interaction_profiles/khr/simple_controller (fallback)
++ *
++ * WHY NOT /interaction_profiles/khr/generic_controller
++ * ----------------------------------------------------
++ * That profile looks like the natural fit for a 3DoF remote but is unusable
++ * here, and the reason is not obvious from the header:
++ *
++ *   - It is gated behind XRT_FEATURE_OPENXR_INTERACTION_KHR_GENERIC, which
++ *     ships OFF (CMakeLists.txt: "This can't be enabled currently because the
++ *     current code in Monado doesn't follow the spec"). With the option off,
++ *     OXR_HAVE_KHR_generic_controller is undefined and the generated
++ *     ext_verify_fn reports *out_supported = false, so an app calling
++ *     xrSuggestInteractionProfileBindings() with this path gets
++ *     XR_ERROR_PATH_UNSUPPORTED. Verified against the shipped runtime binary:
++ *     the string "XR_KHR_generic_controller" occurs 0 times in
++ *     libopenxr_monado.so while every enabled extension occurs twice.
++ *   - Even when compiled in, the profile only exposes primary / secondary /
++ *     thumbstick / trigger / squeeze. It has no system, menu, back, volume or
++ *     trackpad-touch subpath at all, so home / back / touch could never be
++ *     bound.
++ *
++ * htc/vive_controller is the one profile in bindings.json that matches a
++ * handheld 3DoF remote and carries no extension gate (extension = null), so it
++ * is always registered regardless of any XRT_FEATURE_* switch. Its subpaths
++ * cover everything this remote has:
++ *
++ *   /input/system     <- bit4 home
++ *   /input/menu       <- bit5 back
++ *   /input/trigger    <- bit0 trigger   (both click and value)
++ *   /input/trackpad   <- [15][16] position + bit1 click + touch contact
++ *   /input/grip, /input/aim <- the fused orientation
++ *
++ * The two volume buttons (bit2/bit3) have no home in any hand-held interaction
++ * profile: the only profiles in bindings.json that expose /input/volume_up and
++ * /input/volume_down are htc/vive_pro (subaction path /user/head) and
++ * mndx/oculus_remote (gated behind MNDX_oculus_remote, subaction path
++ * /user/gamepad). Volume is a shell-level concern anyway, so the shell keeps
++ * handling those bits and they are deliberately not mapped here.
++ *
++ * The simple_controller fallback is what simulated_controller.c does for the
++ * ML2 and WMR devices: an app that only suggests khr/simple_controller can
++ * still bind select + menu + aim, rather than seeing no device at all.
 + *
 + * @ingroup drv_android
 + */
@@ -176,8 +220,10 @@ index 0000000..c1f8b83
 +	float touch_x;
 +	float touch_y;
 +	bool touch_contact;
-+	bool primary_click;
-+	bool secondary_click;
++	bool trigger_click;
++	bool touchpad_click;
++	bool system_click;
++	bool menu_click;
 +
 +	//! u_var exposed tunables for under-the-lens A/B.
 +	float cfg_accel_reject;
@@ -189,6 +235,25 @@ index 0000000..c1f8b83
 +{
 +	return (struct cv10_ctrl *)xdev;
 +}
++
++/*!
++ * Indices into cv10_ctrl::base.inputs. Declared as an enum rather than bare
++ * numbers so update_inputs() and create() cannot drift apart.
++ */
++enum cv10_ctrl_input_index
++{
++	CV10_CTRL_TRIGGER_CLICK = 0,
++	CV10_CTRL_TRIGGER_VALUE,
++	CV10_CTRL_TRACKPAD,
++	CV10_CTRL_TRACKPAD_CLICK,
++	CV10_CTRL_TRACKPAD_TOUCH,
++	CV10_CTRL_SYSTEM_CLICK,
++	CV10_CTRL_MENU_CLICK,
++	CV10_CTRL_GRIP_POSE,
++	CV10_CTRL_AIM_POSE,
++
++	CV10_CTRL_INPUT_COUNT,
++};
 +
 +/* ------------------------------------------------------------- readers ---- */
 +
@@ -243,7 +308,7 @@ index 0000000..c1f8b83
 +{
 +	struct cv10_ctrl *d = cv10_ctrl(xdev);
 +
-+	if (name != XRT_INPUT_GENERIC_AIM_POSE && name != XRT_INPUT_GENERIC_GRIP_POSE) {
++	if (name != XRT_INPUT_VIVE_AIM_POSE && name != XRT_INPUT_VIVE_GRIP_POSE) {
 +		U_LOG_E("cv10_ctrl: unknown pose input %u", (unsigned)name);
 +		return XRT_ERROR_DEVICE_CREATION_FAILED;
 +	}
@@ -287,18 +352,25 @@ index 0000000..c1f8b83
 +
 +	os_mutex_lock(&d->lock);
 +	if (d->frames > 0) {
-+		xdev->inputs[0].value.boolean = d->primary_click;
-+		xdev->inputs[1].value.boolean = d->secondary_click;
-+		xdev->inputs[2].value.vec2.x = d->touch_x;
-+		xdev->inputs[2].value.vec2.y = d->touch_y;
-+		xdev->inputs[3].value.boolean = d->touch_contact;
++		xdev->inputs[CV10_CTRL_TRIGGER_CLICK].value.boolean = d->trigger_click;
++		// The trigger is a plain switch on this remote: no analogue travel.
++		xdev->inputs[CV10_CTRL_TRIGGER_VALUE].value.vec1.x = d->trigger_click ? 1.0f : 0.0f;
++		xdev->inputs[CV10_CTRL_TRACKPAD].value.vec2.x = d->touch_x;
++		xdev->inputs[CV10_CTRL_TRACKPAD].value.vec2.y = d->touch_y;
++		xdev->inputs[CV10_CTRL_TRACKPAD_CLICK].value.boolean = d->touchpad_click;
++		xdev->inputs[CV10_CTRL_TRACKPAD_TOUCH].value.boolean = d->touch_contact;
++		xdev->inputs[CV10_CTRL_SYSTEM_CLICK].value.boolean = d->system_click;
++		xdev->inputs[CV10_CTRL_MENU_CLICK].value.boolean = d->menu_click;
 +	} else {
 +		// Untracked: release everything so apps do not see stuck buttons.
-+		xdev->inputs[0].value.boolean = false;
-+		xdev->inputs[1].value.boolean = false;
-+		xdev->inputs[2].value.vec2.x = 0.0f;
-+		xdev->inputs[2].value.vec2.y = 0.0f;
-+		xdev->inputs[3].value.boolean = false;
++		xdev->inputs[CV10_CTRL_TRIGGER_CLICK].value.boolean = false;
++		xdev->inputs[CV10_CTRL_TRIGGER_VALUE].value.vec1.x = 0.0f;
++		xdev->inputs[CV10_CTRL_TRACKPAD].value.vec2.x = 0.0f;
++		xdev->inputs[CV10_CTRL_TRACKPAD].value.vec2.y = 0.0f;
++		xdev->inputs[CV10_CTRL_TRACKPAD_CLICK].value.boolean = false;
++		xdev->inputs[CV10_CTRL_TRACKPAD_TOUCH].value.boolean = false;
++		xdev->inputs[CV10_CTRL_SYSTEM_CLICK].value.boolean = false;
++		xdev->inputs[CV10_CTRL_MENU_CLICK].value.boolean = false;
 +	}
 +	os_mutex_unlock(&d->lock);
 +
@@ -364,10 +436,13 @@ index 0000000..c1f8b83
 +	cv10_ctrl_fusion_get_quat(&d->fusion, (float *)&d->quat);
 +
 +	// Button mask: bit0 trigger, bit1 touchpad press, bit2/3 volume,
-+	// bit4 home, bit5 back.
++	// bit4 home, bit5 back. Volume has no slot in any hand-held interaction
++	// profile and is handled by the shell, so those two bits are ignored here.
 +	const uint8_t keys = b[0];
-+	d->primary_click = (keys & 0x02) != 0;    // touchpad press = select
-+	d->secondary_click = (keys & 0x20) != 0;  // back = menu
++	d->trigger_click = (keys & 0x01) != 0;
++	d->touchpad_click = (keys & 0x02) != 0;
++	d->system_click = (keys & 0x10) != 0; // home -> /input/system
++	d->menu_click = (keys & 0x20) != 0;   // back -> /input/menu
 +
 +	const uint8_t tx = b[15];
 +	const uint8_t ty = b[16];
@@ -411,21 +486,52 @@ index 0000000..c1f8b83
 +
 +/* --------------------------------------------------------------- create ---- */
 +
++/*!
++ * Fallback profile: lets an app that only suggests khr/simple_controller still
++ * bind this remote. Mirrors what simulated_controller.c does for ML2 / WMR.
++ *
++ * The from-names are the simple_controller inputs, the device-names are ours;
++ * see struct xrt_binding_input_pair and find_xdev_name_from_pairs() in
++ * oxr_input.c. Every device-name listed here must exist in base.inputs.
++ */
++static struct xrt_binding_input_pair cv10_ctrl_to_simple_inputs[] = {
++    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_VIVE_TRIGGER_CLICK},
++    {XRT_INPUT_SIMPLE_MENU_CLICK, XRT_INPUT_VIVE_SYSTEM_CLICK},
++    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_VIVE_AIM_POSE},
++    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_VIVE_GRIP_POSE},
++};
++
++static struct xrt_binding_profile cv10_ctrl_binding_profiles[] = {
++    {
++        // Deliberately only the fallback. Do NOT add an entry for
++        // XRT_DEVICE_VIVE_WAND here: get_matching_binding_profile() in
++        // oxr_input.c returns a profile whenever xdev->binding_profiles[]
++        // matches, and do_inputs() then takes the *remapping* branch
++        // unconditionally. An entry naming our own profile would therefore
++        // force every binding through cv10_ctrl_to_simple_inputs-style pairs
++        // instead of the direct base.inputs[] names, and the vive_controller
++        // bindings would stop working. simulated_controller.c does the same
++        // for ML2 / WMR: the device's own profile is implied by base.name.
++        .name = XRT_DEVICE_SIMPLE_CONTROLLER,
++        .inputs = cv10_ctrl_to_simple_inputs,
++        .input_count = ARRAY_SIZE(cv10_ctrl_to_simple_inputs),
++        .outputs = NULL,
++        .output_count = 0,
++    },
++};
++
 +struct xrt_device *
 +cv10_ctrl_create(void)
 +{
 +	enum u_device_alloc_flags flags =
 +	    (enum u_device_alloc_flags)(U_DEVICE_ALLOC_TRACKING_NONE);
 +
-+	// 4 digital buttons + 1 vec2 touch axis. Order must match update_inputs().
-+	struct cv10_ctrl *d = U_DEVICE_ALLOCATE(struct cv10_ctrl, flags, 4, 0);
++	struct cv10_ctrl *d = U_DEVICE_ALLOCATE(struct cv10_ctrl, flags, CV10_CTRL_INPUT_COUNT, 0);
 +
-+	d->base.name = XRT_DEVICE_GENERIC_CONTROLLER;
-+	// xrt_defines.h has no XRT_DEVICE_TYPE_GENERIC_CONTROLLER: the controller role
-+	// enum only distinguishes hands, and the generic_controller interaction
-+	// profile is selected by xrt_device::name (see oxr_bindings.py, which emits
-+	// `.name = <monado_device_enum>`), not by this field. RIGHT_HAND is the
-+	// accurate description of a single handheld remote.
++	d->base.name = XRT_DEVICE_VIVE_WAND;
++	// xrt_defines.h has no GENERIC controller role: the controller role enum
++	// only distinguishes hands. RIGHT_HAND is the accurate description of a
++	// single handheld remote and is what drives u_device_assign_xdev_roles().
 +	d->base.device_type = XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
 +	snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "GlassTheater CV10 Remote");
 +	snprintf(d->base.serial, XRT_DEVICE_NAME_LEN, "GlassTheater CV10 Remote UDP");
@@ -433,10 +539,18 @@ index 0000000..c1f8b83
 +	u_device_populate_function_pointers(&d->base, cv10_ctrl_get_tracked_pose, cv10_ctrl_destroy);
 +	d->base.update_inputs = cv10_ctrl_update_inputs;
 +
-+	d->base.inputs[0].name = XRT_INPUT_GENERIC_PRIMARY_CLICK;
-+	d->base.inputs[1].name = XRT_INPUT_GENERIC_SECONDARY_CLICK;
-+	d->base.inputs[2].name = XRT_INPUT_GENERIC_THUMBSTICK;
-+	d->base.inputs[3].name = XRT_INPUT_GENERIC_THUMBSTICK_CLICK;
++	d->base.inputs[CV10_CTRL_TRIGGER_CLICK].name = XRT_INPUT_VIVE_TRIGGER_CLICK;
++	d->base.inputs[CV10_CTRL_TRIGGER_VALUE].name = XRT_INPUT_VIVE_TRIGGER_VALUE;
++	d->base.inputs[CV10_CTRL_TRACKPAD].name = XRT_INPUT_VIVE_TRACKPAD;
++	d->base.inputs[CV10_CTRL_TRACKPAD_CLICK].name = XRT_INPUT_VIVE_TRACKPAD_CLICK;
++	d->base.inputs[CV10_CTRL_TRACKPAD_TOUCH].name = XRT_INPUT_VIVE_TRACKPAD_TOUCH;
++	d->base.inputs[CV10_CTRL_SYSTEM_CLICK].name = XRT_INPUT_VIVE_SYSTEM_CLICK;
++	d->base.inputs[CV10_CTRL_MENU_CLICK].name = XRT_INPUT_VIVE_MENU_CLICK;
++	d->base.inputs[CV10_CTRL_GRIP_POSE].name = XRT_INPUT_VIVE_GRIP_POSE;
++	d->base.inputs[CV10_CTRL_AIM_POSE].name = XRT_INPUT_VIVE_AIM_POSE;
++
++	d->base.binding_profiles = cv10_ctrl_binding_profiles;
++	d->base.binding_profile_count = ARRAY_SIZE(cv10_ctrl_binding_profiles);
 +
 +	d->log_level = debug_get_log_option_cv10_ctrl_log();
 +	d->sock = -1;
@@ -501,10 +615,10 @@ index 0000000..c1f8b83
 +}
 diff --git a/src/xrt/drivers/android/cv10_ctrl.h b/src/xrt/drivers/android/cv10_ctrl.h
 new file mode 100644
-index 0000000..feb85f1
+index 0000000..e86f88e
 --- /dev/null
 +++ b/src/xrt/drivers/android/cv10_ctrl.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,52 @@
 +// Copyright 2026, GlassTheater project.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
@@ -532,8 +646,12 @@ index 0000000..feb85f1
 + * with the driver, so it forwards raw frames and cv10_ctrl_fusion solves the
 + * orientation in C (see cv10_ctrl_fusion.h for why accel+mag and not a gyro).
 + *
-+ * Registered as XRT_DEVICE_GENERIC_CONTROLLER so it binds to the standard
-+ * /interaction_profiles/khr/generic_controller profile that ships in Monado.
++ * Registered as XRT_DEVICE_VIVE_WAND so it binds to
++ * /interaction_profiles/htc/vive_controller, with khr/simple_controller as a
++ * registered fallback. khr/generic_controller is NOT used: Monado ships that
++ * profile behind a default-OFF XRT_FEATURE_OPENXR_INTERACTION_KHR_GENERIC
++ * switch, and it has no system / menu / volume / trackpad-touch subpath anyway.
++ * See the BINDING PROFILE comment in cv10_ctrl.c for the full reasoning.
 + *
 + * @ingroup drv_cv10
 + */
