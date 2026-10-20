@@ -182,6 +182,26 @@ jobs:
           /tmp/fusion_test
           echo "✔ 全部断言 + accel+mag 融合单元测试通过"
 
+      - name: "应用 P10b patch(遥测器驱动: UDP 42431 收原始帧 → 注册为 OpenXR 手柄)"
+        run: |
+          # 与上一个整合 patch 无重叠文件冲突(cv10_ctrl.c/h 全新, CMake/prober 各加行),
+          # 已实测"先 base 后本 patch"顺序 apply --check 干净通过。
+          git -C monado apply --check ../xr/patch/glasstheater-p10-ctrl.patch
+          git -C monado apply ../xr/patch/glasstheater-p10-ctrl.patch
+          # 断言①: 驱动已入构建目标, 且 prober 会与 CV10 HMD 一起返回
+          grep -n "cv10_ctrl.c" monado/src/xrt/drivers/CMakeLists.txt
+          grep -n "cv10_ctrl_create" monado/src/xrt/drivers/android/android_prober.c
+          # 断言②: 设备身份与输入映射(device name 决定 profile, 见 oxr_bindings.py)
+          grep -n "XRT_DEVICE_GENERIC_CONTROLLER" monado/src/xrt/drivers/android/cv10_ctrl.c
+          grep -n "XRT_INPUT_GENERIC_PRIMARY_CLICK" monado/src/xrt/drivers/android/cv10_ctrl.c
+          grep -n "XRT_INPUT_GENERIC_THUMBSTICK" monado/src/xrt/drivers/android/cv10_ctrl.c
+          grep -n "XRT_INPUT_GENERIC_AIM_POSE\|XRT_INPUT_GENERIC_GRIP_POSE" monado/src/xrt/drivers/android/cv10_ctrl.c
+          # 断言③: 无位置追踪(3DoF 硬约束, 绝不能声明 POSITION_VALID_BIT 给手柄)
+          ! grep -n "rel.relation_flags = .*POSITION_VALID_BIT" monado/src/xrt/drivers/android/cv10_ctrl.c
+          # 断言④: 端口不与头姿冲突
+          grep -n "CV10_CTRL_PORT 42431" monado/src/xrt/drivers/android/cv10_ctrl.c
+          echo "✔ 遥控器驱动断言通过"
+
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
         run: |

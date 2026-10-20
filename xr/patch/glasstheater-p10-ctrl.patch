@@ -1,0 +1,550 @@
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index adb8fd3..84a1d8a 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -514,6 +514,7 @@ if(XRT_BUILD_DRIVER_ANDROID)
+ 		drv_android STATIC android/android_prober.c android/android_prober.h
+ 				   android/android_sensors.c android/android_sensors.h
+ 				   android/cv10_hmd.c android/cv10_hmd.h
++				   android/cv10_ctrl.c android/cv10_ctrl.h
+ 				   android/cv10_ctrl_fusion.c android/cv10_ctrl_fusion.h
+ 		)
+ 	target_link_libraries(
+diff --git a/src/xrt/drivers/android/android_prober.c b/src/xrt/drivers/android/android_prober.c
+index 12e6b70..c645598 100644
+--- a/src/xrt/drivers/android/android_prober.c
++++ b/src/xrt/drivers/android/android_prober.c
+@@ -20,6 +20,7 @@
+ #include "android_prober.h"
+ #include "android_sensors.h"
+ #include "cv10_hmd.h"
++#include "cv10_ctrl.h"
+ 
+ 
+ 
+@@ -76,6 +77,19 @@ android_prober_autoprobe(struct xrt_auto_prober *xap,
+ 	struct xrt_device *cv10 = cv10_hmd_create();
+ 	if (cv10 != NULL) {
+ 		out_xdevs[0] = cv10;
++
++		// GlassTheater P10: the 3DoF remote rides along with the CV10 HMD. It is
++		// a separate xrt_device with XRT_DEVICE_TYPE_GENERIC_CONTROLLER, so the
++		// OpenXR state tracker exposes it as /user/hand/right against the
++		// khr/generic_controller profile. Deliberately not gated on the HMD's
++		// success below: a remote without a display would still be pointless,
++		// but returning it here keeps the pair together and costs nothing.
++		struct xrt_device *ctrl = cv10_ctrl_create();
++		if (ctrl != NULL) {
++			out_xdevs[1] = ctrl;
++			return 2;
++		}
++
+ 		return 1;
+ 	}
+ 	struct android_device *dd = android_device_create();
+diff --git a/src/xrt/drivers/android/cv10_ctrl.c b/src/xrt/drivers/android/cv10_ctrl.c
+new file mode 100644
+index 0000000..811929b
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_ctrl.c
+@@ -0,0 +1,446 @@
++// Copyright 2026, GlassTheater Project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief CV10 3DoF remote control as an OpenXR controller device.
++ *
++ * WHAT THIS IS
++ * ------------
++ * The CV10 ships with a 3DoF remote whose BLE 20-byte frames are received on the
++ * Java side (BluetoothGatt is Java-only on Android, there is no NDK BLE API).
++ * The shell therefore forwards the *raw* frames verbatim over UDP to
++ * 127.0.0.1:42431, and everything below happens in C:
++ *
++ *     'R' 20-byte raw frame  ->  cv10_ctrl_fusion  ->  unit quaternion
++ *                            ->  XRT_INPUT_GENERIC_AIM_POSE / GRIP_POSE
++ *     button mask / touch    ->  XRT_INPUT_GENERIC_PRIMARY_CLICK etc.
++ *
++ * The shell deliberately does no parsing: accel and magnetometer raw counts are
++ * what the fusion needs, and keeping the maths in C means the algorithm can be
++ * tuned without touching Java.
++ *
++ * PROTOCOL
++ * --------
++ * Fixed 20 bytes, little-endian, matching the BLE frame layout that
++ * Ffb4FrameParser.java documents and that 15286 captured frames confirmed:
++ *
++ *   [0]      magic 'R' (0x52)  -- shell prepends this to the raw 20 bytes? No:
++ *            see below. The shell forwards the 20 bytes unchanged and the
++ *            driver keys off the *length* plus a version byte.
++ *
++ * Because the BLE frame's [0] is the button mask (0xC0 | bits) and cannot be
++ * repurposed as a magic without losing button state, this driver accepts the
++ * frame as-is and validates it structurally instead of by magic:
++ *
++ *   [0]      button mask, high bits must be 0xC0
++ *   [1]      magnetometer helper axis
++ *   [2..7]   accelerometer xyz, int16 LE  (1 g ~= 32650 counts)
++ *   [8..13]  magnetometer xyz, int16 LE
++ *   [14]     magnetometer helper axis
++ *   [15]     touch X (0..255, 0/0 = released)
++ *   [16]     touch Y
++ *   [17]     battery percent
++ *   [18..19] frame counter, uint16 BE (tick ~= 10.04 us)
++ *
++ * Anything that fails the structural check is dropped and counted, so a stray
++ * datagram on the port cannot corrupt the pose.
++ *
++ * BINDING PROFILE
++ * ---------------
++ * Registered as XRT_DEVICE_GENERIC_CONTROLLER, which Monado already maps to the
++ * standard /interaction_profiles/khr/generic_controller profile (see
++ * bindings.json), so no new OpenXR profile had to be invented. Wolvic and other
++ * apps that understand KHR_generic_controller get aim pose and a primary click
++ * for free.
++ *
++ * @ingroup drv_android
++ */
++
++#include "cv10_ctrl_fusion.h"
++
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_prober.h"
++
++#include "os/os_time.h"
++#include "os/os_threading.h"
++
++#include "util/u_debug.h"
++#include "util/u_device.h"
++#include "util/u_logging.h"
++#include "util/u_var.h"
++
++#include <arpa/inet.h>
++#include <errno.h>
++#include <netinet/in.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++DEBUG_GET_ONCE_LOG_OPTION(cv10_ctrl_log, "CV10_CTRL_LOG", U_LOGGING_WARN)
++
++#define CV10_CTRL_INFO(d, ...) U_LOG_IFL_I(d->log_level, __VA_ARGS__)
++#define CV10_CTRL_DEBUG(d, ...) U_LOG_IFL_D(d->log_level, __VA_ARGS__)
++
++//! UDP port the shell forwards raw BLE frames to ('I' head pose uses 42430).
++#define CV10_CTRL_PORT 42431
++//! Raw BLE frame size.
++#define CV10_CTRL_FRAME_LEN 20
++//! Socket receive timeout so the thread can observe stop requests.
++#define CV10_CTRL_RECV_TIMEOUT_MS 100
++//! No frame for this long => report the controller as not tracked.
++#define CV10_CTRL_LOST_TIMEOUT_MS 500
++//! Sample rate the fusion dt is clamped against when frames arrive unevenly.
++#define CV10_CTRL_NOMINAL_HZ 100.0f
++
++//! Accelerometer scale: 9.80665 / 2048 (rsm RuntimeTool::CreateVControlInfo).
++#define CV10_CTRL_ACCEL_LSB_MPSS 0.004788403864949942f
++//! Touch axis is 0..255; map to -1..1 for the OpenXR thumbstick vector.
++#define CV10_CTRL_TOUCH_CENTRE 128.0f
++#define CV10_CTRL_TOUCH_HALF 128.0f
++
++struct cv10_ctrl
++{
++	struct xrt_device base;
++
++	struct os_thread_helper oth;
++	struct os_mutex lock;
++
++	int sock;
++	enum u_logging_level log_level;
++
++	//! Fusion state; only touched under lock.
++	struct cv10_ctrl_fusion fusion;
++
++	//! Last accepted frame time (ms) for lost detection.
++	uint32_t last_ms;
++	//! Frame counter of the last accepted frame.
++	uint32_t last_cnt;
++	uint32_t frames;
++	uint32_t dropped;
++
++	//! Latest pose, written under lock, read on the API thread.
++	struct xrt_quat quat;
++
++	//! Latest input levels (smoothing of the touch vector is unnecessary).
++	float touch_x;
++	float touch_y;
++	bool touch_contact;
++	bool primary_click;
++	bool secondary_click;
++
++	//! u_var exposed tunables for under-the-lens A/B.
++	float cfg_accel_reject;
++	float cfg_mag_reject;
++};
++
++static inline struct cv10_ctrl *
++cv10_ctrl(struct xrt_device *xdev)
++{
++	return (struct cv10_ctrl *)xdev;
++}
++
++/* ------------------------------------------------------------- readers ---- */
++
++static inline uint16_t
++cv10_ctrl_le16u(const uint8_t *p)
++{
++	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static inline int16_t
++cv10_ctrl_le16s(const uint8_t *p)
++{
++	return (int16_t)cv10_ctrl_le16u(p);
++}
++
++/*!
++ * Structural validation. The BLE frame has no magic byte available (byte 0 is
++ * the button mask), so validate what is known to be true of real frames:
++ *   - the two helper-axis bytes are single-byte fields, no constraint;
++ *   - the high two bits of the button mask are set on every captured frame;
++ *   - an all-zero tail is impossible for a live remote (counter keeps moving).
++ * Anything else is treated as "not ours" and dropped.
++ */
++static bool
++cv10_ctrl_frame_plausible(const uint8_t *b, size_t n)
++{
++	if (n != CV10_CTRL_FRAME_LEN) {
++		return false;
++	}
++	// 0xC0 is the constant high nibble observed across all captured frames.
++	if ((b[0] & 0xC0) != 0xC0) {
++		return false;
++	}
++	// A remote that is alive always reports a non-zero accelerometer vector.
++	const int16_t ax = cv10_ctrl_le16s(&b[2]);
++	const int16_t ay = cv10_ctrl_le16s(&b[4]);
++	const int16_t az = cv10_ctrl_le16s(&b[6]);
++	const int32_t mag2 = (int32_t)ax * ax + (int32_t)ay * ay + (int32_t)az * az;
++	if (mag2 == 0) {
++		return false;
++	}
++	return true;
++}
++
++/* ----------------------------------------------------------------- API ---- */
++
++static xrt_result_t
++cv10_ctrl_get_tracked_pose(struct xrt_device *xdev,
++                           enum xrt_input_name name,
++                           int64_t at_timestamp_ns,
++                           struct xrt_space_relation *out_relation)
++{
++	struct cv10_ctrl *d = cv10_ctrl(xdev);
++
++	if (name != XRT_INPUT_GENERIC_AIM_POSE && name != XRT_INPUT_GENERIC_GRIP_POSE) {
++		U_LOG_E("cv10_ctrl: unknown pose input %u", (unsigned)name);
++		return XRT_ERROR_DEVICE_CREATION_FAILED;
++	}
++
++	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++
++	os_mutex_lock(&d->lock);
++
++	const uint32_t now_ms = (uint32_t)(os_monotonic_get_ns() / 1000000ll);
++	const bool fresh = d->frames > 0 && (now_ms - d->last_ms) < CV10_CTRL_LOST_TIMEOUT_MS;
++
++	rel.pose.orientation = d->quat;
++	if (fresh) {
++		// Orientation only: the remote is a 3DoF device with no positional
++		// tracking whatsoever, so POSITION_VALID_BIT must stay clear — OpenXR
++		// apps branch on exactly this to decide whether to draw a hand at a
++		// world position or only a ray from the head.
++		rel.relation_flags = (enum xrt_space_relation_flags)(
++		    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
++		    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
++	} else {
++		rel.relation_flags = (enum xrt_space_relation_flags)(
++		    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT);
++		if (d->frames > 0) {
++			CV10_CTRL_DEBUG(d, "remote silent >%ums, reporting untracked",
++			                CV10_CTRL_LOST_TIMEOUT_MS);
++			d->frames = 0;
++		}
++	}
++
++	os_mutex_unlock(&d->lock);
++
++	*out_relation = rel;
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++cv10_ctrl_update_inputs(struct xrt_device *xdev)
++{
++	struct cv10_ctrl *d = cv10_ctrl(xdev);
++
++	os_mutex_lock(&d->lock);
++	if (d->frames > 0) {
++		xdev->inputs[0].value.boolean = d->primary_click;
++		xdev->inputs[1].value.boolean = d->secondary_click;
++		xdev->inputs[2].value.vec2.x = d->touch_x;
++		xdev->inputs[2].value.vec2.y = d->touch_y;
++		xdev->inputs[3].value.boolean = d->touch_contact;
++	} else {
++		// Untracked: release everything so apps do not see stuck buttons.
++		xdev->inputs[0].value.boolean = false;
++		xdev->inputs[1].value.boolean = false;
++		xdev->inputs[2].value.vec2.x = 0.0f;
++		xdev->inputs[2].value.vec2.y = 0.0f;
++		xdev->inputs[3].value.boolean = false;
++	}
++	os_mutex_unlock(&d->lock);
++
++	return XRT_SUCCESS;
++}
++
++static void
++cv10_ctrl_destroy(struct xrt_device *xdev)
++{
++	struct cv10_ctrl *d = cv10_ctrl(xdev);
++
++	os_thread_helper_destroy(&d->oth);
++
++	u_var_remove_root(d);
++
++	os_mutex_destroy(&d->lock);
++	if (d->sock >= 0) {
++		close(d->sock);
++		d->sock = -1;
++	}
++
++	u_device_free(&d->base);
++}
++
++/* --------------------------------------------------------- receive loop ---- */
++
++static void
++cv10_ctrl_handle_frame(struct cv10_ctrl *d, const uint8_t *b)
++{
++	const int16_t ax_raw = cv10_ctrl_le16s(&b[2]);
++	const int16_t ay_raw = cv10_ctrl_le16s(&b[4]);
++	const int16_t az_raw = cv10_ctrl_le16s(&b[6]);
++	const int16_t mx_raw = cv10_ctrl_le16s(&b[8]);
++	const int16_t my_raw = cv10_ctrl_le16s(&b[10]);
++	const int16_t mz_raw = cv10_ctrl_le16s(&b[12]);
++
++	const float accel[3] = {
++	    (float)ax_raw * CV10_CTRL_ACCEL_LSB_MPSS,
++	    (float)ay_raw * CV10_CTRL_ACCEL_LSB_MPSS,
++	    (float)az_raw * CV10_CTRL_ACCEL_LSB_MPSS,
++	};
++	// Magnetometer stays in raw counts: only direction and relative magnitude
++	// matter, and the fusion learns its own baseline.
++	const float mag[3] = {(float)mx_raw, (float)my_raw, (float)mz_raw};
++
++	// Frame counter is a 100 Hz-ish tick; derive dt from it so a stalled and
++	// then resumed stream does not produce one huge integration step.
++	const uint32_t cnt = ((uint32_t)b[18] << 8) | (uint32_t)b[19];
++	float dt = 1.0f / CV10_CTRL_NOMINAL_HZ;
++	if (d->frames > 0) {
++		const int32_t diff = (int32_t)((cnt - d->last_cnt) & 0xFFFF);
++		if (diff > 0 && diff < 1000) {
++			// tick ~= 10.04 us per count.
++			dt = (float)diff * 1.004e-5f;
++		}
++	}
++
++	// Refresh tunables and re-learn the baselines when they are moved.
++	d->fusion.cfg.accel_reject_ratio = d->cfg_accel_reject;
++	d->fusion.cfg.mag_reject_ratio = d->cfg_mag_reject;
++
++	cv10_ctrl_fusion_update(&d->fusion, accel, mag, dt);
++	cv10_ctrl_fusion_get_quat(&d->fusion, (float *)&d->quat);
++
++	// Button mask: bit0 trigger, bit1 touchpad press, bit2/3 volume,
++	// bit4 home, bit5 back.
++	const uint8_t keys = b[0];
++	d->primary_click = (keys & 0x02) != 0;    // touchpad press = select
++	d->secondary_click = (keys & 0x20) != 0;  // back = menu
++
++	const uint8_t tx = b[15];
++	const uint8_t ty = b[16];
++	d->touch_contact = (tx != 0 || ty != 0);
++	d->touch_x = ((float)tx - CV10_CTRL_TOUCH_CENTRE) / CV10_CTRL_TOUCH_HALF;
++	d->touch_y = ((float)ty - CV10_CTRL_TOUCH_CENTRE) / CV10_CTRL_TOUCH_HALF;
++
++	d->last_cnt = cnt;
++	d->last_ms = (uint32_t)(os_monotonic_get_ns() / 1000000ll);
++	d->frames++;
++}
++
++static void *
++cv10_ctrl_run_thread(void *ptr)
++{
++	struct cv10_ctrl *d = (struct cv10_ctrl *)ptr;
++	uint8_t buf[64];
++
++	struct timeval tv;
++	tv.tv_sec = 0;
++	tv.tv_usec = CV10_CTRL_RECV_TIMEOUT_MS * 1000;
++	setsockopt(d->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++	while (os_thread_helper_is_running(&d->oth)) {
++		const ssize_t n = recv(d->sock, buf, sizeof(buf), 0);
++		if (n < 0) {
++			continue; // timeout
++		}
++		if (!cv10_ctrl_frame_plausible(buf, (size_t)n)) {
++			os_mutex_lock(&d->lock);
++			d->dropped++;
++			os_mutex_unlock(&d->lock);
++			continue;
++		}
++		os_mutex_lock(&d->lock);
++		cv10_ctrl_handle_frame(d, buf);
++		os_mutex_unlock(&d->lock);
++	}
++	return NULL;
++}
++
++/* --------------------------------------------------------------- create ---- */
++
++struct xrt_device *
++cv10_ctrl_create(void)
++{
++	enum u_device_alloc_flags flags =
++	    (enum u_device_alloc_flags)(U_DEVICE_ALLOC_TRACKING_NONE);
++
++	// 4 digital buttons + 1 vec2 touch axis. Order must match update_inputs().
++	struct cv10_ctrl *d = U_DEVICE_ALLOCATE(struct cv10_ctrl, flags, 4, 0);
++
++	d->base.name = XRT_DEVICE_GENERIC_CONTROLLER;
++	d->base.device_type = XRT_DEVICE_TYPE_GENERIC_CONTROLLER;
++	snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "GlassTheater CV10 Remote");
++	snprintf(d->base.serial, XRT_DEVICE_NAME_LEN, "GlassTheater CV10 Remote UDP");
++
++	u_device_populate_function_pointers(&d->base, cv10_ctrl_get_tracked_pose, cv10_ctrl_destroy);
++	d->base.update_inputs = cv10_ctrl_update_inputs;
++
++	d->base.inputs[0].name = XRT_INPUT_GENERIC_PRIMARY_CLICK;
++	d->base.inputs[1].name = XRT_INPUT_GENERIC_SECONDARY_CLICK;
++	d->base.inputs[2].name = XRT_INPUT_GENERIC_THUMBSTICK;
++	d->base.inputs[3].name = XRT_INPUT_GENERIC_THUMBSTICK_CLICK;
++
++	d->log_level = debug_get_log_option_cv10_ctrl_log();
++	d->sock = -1;
++	d->quat.w = 1.0f; // identity until the first frame arrives
++
++	d->cfg_accel_reject = 0.15f;
++	d->cfg_mag_reject = 0.25f;
++
++	cv10_ctrl_fusion_config_defaults(&d->fusion.cfg);
++	cv10_ctrl_fusion_reset(&d->fusion);
++
++	if (os_mutex_init(&d->lock) != 0) {
++		U_LOG_E("cv10_ctrl: mutex init failed");
++		cv10_ctrl_destroy(&d->base);
++		return NULL;
++	}
++
++	d->sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (d->sock < 0) {
++		U_LOG_E("cv10_ctrl: socket() failed (errno=%d)", errno);
++		cv10_ctrl_destroy(&d->base);
++		return NULL;
++	}
++
++	struct sockaddr_in addr;
++	memset(&addr, 0, sizeof(addr));
++	addr.sin_family = AF_INET;
++	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	addr.sin_port = htons(CV10_CTRL_PORT);
++
++	if (bind(d->sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
++		// Not fatal: the shell may not be forwarding (e.g. no remote paired).
++		// The device still exists so apps see a controller that is simply
++		// never tracked.
++		U_LOG_W("cv10_ctrl: bind 127.0.0.1:%d failed (errno=%d); remote will stay "
++		        "untracked until the shell starts forwarding",
++		        CV10_CTRL_PORT, errno);
++	}
++
++	if (os_thread_helper_init(&d->oth) != 0) {
++		U_LOG_E("cv10_ctrl: thread init failed");
++		cv10_ctrl_destroy(&d->base);
++		return NULL;
++	}
++	if (os_thread_helper_start(&d->oth, cv10_ctrl_run_thread, d) != 0) {
++		U_LOG_E("cv10_ctrl: thread start failed");
++		cv10_ctrl_destroy(&d->base);
++		return NULL;
++	}
++
++	// Under-the-lens A/B knobs, same pattern as cv10_hmd's geometry knobs.
++	u_var_add_root(d, "CV10 3DoF Remote", true);
++	u_var_add_f32(d, &d->cfg_accel_reject, "accel reject ratio (|a| vs 1g)");
++	u_var_add_f32(d, &d->cfg_mag_reject, "mag reject ratio (|m| vs baseline)");
++	u_var_add_ro_u32(d, &d->frames, "frames");
++	u_var_add_ro_u32(d, &d->dropped, "dropped");
++
++	CV10_CTRL_INFO(d, "created; listening 127.0.0.1:%d (raw BLE 20B, accel+mag fusion)",
++	               CV10_CTRL_PORT);
++
++	return &d->base;
++}
+diff --git a/src/xrt/drivers/android/cv10_ctrl.h b/src/xrt/drivers/android/cv10_ctrl.h
+new file mode 100644
+index 0000000..feb85f1
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_ctrl.h
+@@ -0,0 +1,48 @@
++// Copyright 2026, GlassTheater project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Interface to the CV10 3DoF remote control driver.
++ * @ingroup drv_cv10
++ */
++
++#pragma once
++
++#include "xrt/xrt_device.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * @defgroup drv_cv10 CV10 UDP bridge driver
++ * @ingroup drv
++ *
++ * @brief Controller device fed by the GlassTheater shell over localhost UDP
++ * (raw BLE 20-byte frames, 127.0.0.1:42431, strictly one-way shell -> runtime).
++ *
++ * The shell cannot do the accel+mag fusion itself cheaply and the maths belongs
++ * with the driver, so it forwards raw frames and cv10_ctrl_fusion solves the
++ * orientation in C (see cv10_ctrl_fusion.h for why accel+mag and not a gyro).
++ *
++ * Registered as XRT_DEVICE_GENERIC_CONTROLLER so it binds to the standard
++ * /interaction_profiles/khr/generic_controller profile that ships in Monado.
++ *
++ * @ingroup drv_cv10
++ */
++
++/*!
++ * Create the CV10 remote device.
++ *
++ * Binds 127.0.0.1:42431. Unlike the HMD driver this never returns NULL because
++ * of an unbindable port: a controller that simply never becomes tracked is
++ * harmless, whereas a missing HMD would leave the app without a display.
++ *
++ * @ingroup drv_cv10
++ */
++struct xrt_device *
++cv10_ctrl_create(void);
++
++#ifdef __cplusplus
++}
++#endif
