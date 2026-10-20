@@ -1,13 +1,57 @@
+diff --git a/src/xrt/auxiliary/android/build.gradle b/src/xrt/auxiliary/android/build.gradle
+index 8eb0ecf..629f43d 100644
+--- a/src/xrt/auxiliary/android/build.gradle
++++ b/src/xrt/auxiliary/android/build.gradle
+@@ -31,6 +31,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
+diff --git a/src/xrt/auxiliary/android_cardboard/build.gradle b/src/xrt/auxiliary/android_cardboard/build.gradle
+index b974642..3717da2 100644
+--- a/src/xrt/auxiliary/android_cardboard/build.gradle
++++ b/src/xrt/auxiliary/android_cardboard/build.gradle
+@@ -30,6 +30,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
+diff --git a/src/xrt/ipc/android/build.gradle b/src/xrt/ipc/android/build.gradle
+index 3bea81e..83fa05e 100644
+--- a/src/xrt/ipc/android/build.gradle
++++ b/src/xrt/ipc/android/build.gradle
+@@ -55,6 +55,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
+diff --git a/src/xrt/targets/android_common/build.gradle b/src/xrt/targets/android_common/build.gradle
+index c02f75b..dbb0ce9 100644
+--- a/src/xrt/targets/android_common/build.gradle
++++ b/src/xrt/targets/android_common/build.gradle
+@@ -55,6 +55,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
 diff --git a/src/xrt/targets/openxr_android/build.gradle b/src/xrt/targets/openxr_android/build.gradle
-index 97df566..ae0d3fd 100644
+index 97df566..7964186 100644
 --- a/src/xrt/targets/openxr_android/build.gradle
 +++ b/src/xrt/targets/openxr_android/build.gradle
-@@ -268,8 +268,11 @@ android {
-         sourceCompatibility JavaVersion.VERSION_17
-         targetCompatibility JavaVersion.VERSION_17
+@@ -270,6 +270,7 @@ android {
      }
-+    // XR-P2FIX9: 禁用 Kotlin 编译器的 intrinsic 非空断言(对齐 AndroidX 官方三 flag)。
-+    // 根因: Wolvic(release 版 R8 shrink 掉 Intrinsics.checkNotNullParameter) 崩溃。
      kotlinOptions {
          jvmTarget = JavaVersion.VERSION_17
 +        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]

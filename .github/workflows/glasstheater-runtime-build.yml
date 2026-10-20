@@ -197,10 +197,20 @@ jobs:
         run: |
           git -C monado apply --check ../xr/patch/monado-glasstheater-p9.patch
           git -C monado apply ../xr/patch/monado-glasstheater-p9.patch
-          # 断言: freeCompilerArgs 已加三个 Xno-* 断言禁用(修 Wolvic NoSuchMethodError, 对齐 AndroidX)
-          grep -n "Xno-param-assertions" monado/src/xrt/targets/openxr_android/build.gradle
-          grep -n "Xno-call-assertions" monado/src/xrt/targets/openxr_android/build.gradle
-          grep -n "Xno-receiver-assertions" monado/src/xrt/targets/openxr_android/build.gradle
+          # 断言: 全部 5 个含 Kotlin 的模块都加了三个 Xno-* 断言禁用
+          # (v2 根因: 只改 openxr_android 不够, ActivityLifecycleListener 在 auxiliary 模块,
+          #  崩溃类分布在 auxiliary/ipc/android_common/cardboard 四个未改模块)
+          for f in \
+            src/xrt/auxiliary/android/build.gradle \
+            src/xrt/auxiliary/android_cardboard/build.gradle \
+            src/xrt/ipc/android/build.gradle \
+            src/xrt/targets/android_common/build.gradle \
+            src/xrt/targets/openxr_android/build.gradle ; do
+            echo "--- $f ---"
+            grep -n "Xno-param-assertions"  monado/$f
+            grep -n "Xno-call-assertions"    monado/$f
+            grep -n "Xno-receiver-assertions" monado/$f
+          done
 
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
