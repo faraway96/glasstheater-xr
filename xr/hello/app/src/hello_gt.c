@@ -747,19 +747,29 @@ android_main(struct android_app *app)
 
 	LOGI("hello_gt start — expecting Monado runtime via Khronos broker");
 	while (app->destroyRequested == 0) {
+		/* XR-P2FIX14(启动卡死根因): XR 事件必须无条件轮询。
+		 * XR_SESSION_STATE_READY 走 OpenXR 自己的消息管道, **不经过 ALooper**;
+		 * 原实现 session_running=false 时 ALooper_pollOnce(-1) 无限阻塞,
+		 * xrPollEvent 只在恰好有 Android 事件(触摸/插拔/焦点变化)时才被捎带执行
+		 * —— 系统一安静, READY 事件永远没人读, app 卡死在启动态:
+		 * 实测 23:37 启动 23:44 才出首帧(用户碰了手机), 00:29 的实例直接卡死。
+		 * 现在: 每圈先轮询 XR 事件; 渲染态由 frame_loop 里的 xrWaitFrame 掌节奏;
+		 * 等待态用 100ms 超时的 pollOnce, 保证 xrPollEvent 至少 10Hz 被调用。 */
+		poll_xr_events(&g_engine);
+		if (app->destroyRequested)
+			break;
+		if (g_engine.session_running) {
+			frame_loop(&g_engine); /* P1b:含 XR_ERROR_SESSION_LOST 恢复路径 */
+			continue;
+		}
 		int events = 0;
 		struct android_poll_source *source = NULL;
-		/* ALooper_pollOnce(NDK27 标记 pollAll obsoleted,语义等价:单事件返回);
-		 * 阻塞等事件;XR 帧循环节奏由 runtime 的 xrWaitFrame 掌握 */
-		while (ALooper_pollOnce(g_engine.session_running ? 0 : -1, NULL, &events,
-		                        (void **)&source) >= 0) {
+		while (ALooper_pollOnce(100, NULL, &events, (void **)&source) >= 0) {
 			if (source)
 				source->process(app, source);
 			poll_xr_events(&g_engine);
 			if (app->destroyRequested)
 				break;
 		}
-		if (g_engine.session_running)
-			frame_loop(&g_engine); /* P1b:含 XR_ERROR_SESSION_LOST 恢复路径 */
 	}
 }
