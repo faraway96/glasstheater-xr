@@ -1,16 +1,16 @@
 diff --git a/src/xrt/targets/openxr_android/build.gradle b/src/xrt/targets/openxr_android/build.gradle
-index 97df566..851d7f2 100644
+index 97df566..ae0d3fd 100644
 --- a/src/xrt/targets/openxr_android/build.gradle
 +++ b/src/xrt/targets/openxr_android/build.gradle
 @@ -268,8 +268,11 @@ android {
          sourceCompatibility JavaVersion.VERSION_17
          targetCompatibility JavaVersion.VERSION_17
      }
-+    // XR-P2FIX9: 禁用 Kotlin 构造函数参数非空断言插入。Wolvic(release 版 R8 shrink
-+    // 掉了 checkNotNullParameter) 崩溃根因; 详见 XR-ADAPT-01 §15。
++    // XR-P2FIX9: 禁用 Kotlin 编译器的 intrinsic 非空断言(对齐 AndroidX 官方三 flag)。
++    // 根因: Wolvic(release 版 R8 shrink 掉 Intrinsics.checkNotNullParameter) 崩溃。
      kotlinOptions {
          jvmTarget = JavaVersion.VERSION_17
-+        freeCompilerArgs += "-Xno-param-assertions"
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
      }
      packagingOptions {
          resources {
