@@ -76,6 +76,8 @@ typedef struct Engine {
 	GLint a_color;
 	GLuint vbo;
 	GLuint ibo;
+	GLuint line_vbo;   /* XR-P2FIX10: 判定标尺线框顶点(GL_LINES) */
+	GLint line_count;  /* XR-P2FIX10: 线框顶点总数 */
 	float angle;
 } Engine;
 
@@ -228,6 +230,70 @@ init_gl(Engine *e)
 	glGenBuffers(1, &e->ibo);
 	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, e->ibo);
 	glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(k_cube_indices), k_cube_indices, GL_STATIC_DRAW);
+
+	/* XR-P2FIX10: 判定标尺线框。5 个同心圆环(直径 0.2/0.5/1/2/5 m)水平摆在地面
+	 * (y=0, 圆心在头部前方 z 轴), 每个环由 64 段构成; 再在 z=2m 处放一个
+	 * 边长 1m 的正方形绿框(垂直立面)与一个十字线。全部绿色, 头部处于原点,
+	 * 环距眼距离 = 直径 → 无论 FOV 对错, 环的"视角大小"恒定 = 该直径的张角,
+	 * 人眼可直接判断"眼前 2m 那个 1m 方框是否真的是正方形/是否正好在正前方"。
+	 * 不依赖任何数学计算, 纯目视。 */
+	enum { RING_SEG = 64 };
+	const float ring_diams[5] = { 0.2f, 0.5f, 1.0f, 2.0f, 5.0f };
+	const int n_rings = 5;
+	const int n_ray = 4;                       /* 横竖 4 条射线(地面方向) */
+	const int n_square = 4;                    /* z=2m 方框 4 条边(每边 2 顶点) */
+	const int verts_per_ring = RING_SEG * 2;   /* 每环 64 段 × 每段 2 顶点 */
+	const int total_verts = n_rings * verts_per_ring + n_ray * 2 + n_square * 2;
+	GLfloat *lv = (GLfloat *)calloc((size_t)total_verts * 6, sizeof(GLfloat));
+	int w = 0;
+	/* 地面圆环: 圆心 (0,0,-d), 半径 d/2, 水平面(XZ) */
+	for (int r = 0; r < n_rings; r++) {
+		float diam = ring_diams[r];
+		float rad = diam * 0.5f;
+		float cx = 0.0f, cz = -diam; /* 环中心在眼前 diam 米 */
+		for (int i = 0; i < RING_SEG; i++) {
+			float a0 = (float)i / (float)RING_SEG * 6.2831853f;
+			float a1 = (float)(i + 1) / (float)RING_SEG * 6.2831853f;
+			float x0 = cx + cosf(a0) * rad, z0 = cz + sinf(a0) * rad;
+			float x1 = cx + cosf(a1) * rad, z1 = cz + sinf(a1) * rad;
+			lv[w++] = x0; lv[w++] = 0.0f; lv[w++] = z0;
+			lv[w++] = 0.0f; lv[w++] = 1.0f; lv[w++] = 0.0f; /* 绿 */
+			lv[w++] = x1; lv[w++] = 0.0f; lv[w++] = z1;
+			lv[w++] = 0.0f; lv[w++] = 1.0f; lv[w++] = 0.0f;
+		}
+	}
+	/* 4 条地面射线: 从原点沿 +X/-X/+Z/-Z 各长 5m(判断"正前方/等距"的基准轴) */
+	{
+		const float L = 5.0f;
+		float rays[4][6] = {
+		    {0, 0, 0, L, 0, 0}, {0, 0, 0, -L, 0, 0},
+		    {0, 0, 0, 0, 0, -L}, {0, 0, 0, 0, 0, L},
+		};
+		for (int i = 0; i < n_ray; i++) {
+			lv[w++] = rays[i][0]; lv[w++] = rays[i][1]; lv[w++] = rays[i][2];
+			lv[w++] = 0.3f; lv[w++] = 1.0f; lv[w++] = 0.3f; /* 黄绿 */
+			lv[w++] = rays[i][3]; lv[w++] = rays[i][4]; lv[w++] = rays[i][5];
+			lv[w++] = 0.3f; lv[w++] = 1.0f; lv[w++] = 0.3f;
+		}
+	}
+	/* z=-2m 处 1m×1m 正方形绿框(垂直 XY 立面, 判断"2m 处 1m 方框是否正方形")。
+	 * 4 条边, 每边 2 顶点, 组成闭合方框。亮黄色(区别于绿色圆环)。 */
+	{
+		const float h = 0.5f, cz = -2.0f;
+		const float sq[8][3] = {
+		    {-h, -h, cz}, {-h,  h, cz}, {-h,  h, cz}, { h,  h, cz},
+		    { h,  h, cz}, { h, -h, cz}, { h, -h, cz}, {-h, -h, cz},
+		};
+		for (int i = 0; i < 8; i++) {
+			lv[w++] = sq[i][0]; lv[w++] = sq[i][1]; lv[w++] = sq[i][2];
+			lv[w++] = 1.0f; lv[w++] = 1.0f; lv[w++] = 0.0f; /* 亮黄 */
+		}
+	}
+	e->line_count = total_verts;
+	glGenBuffers(1, &e->line_vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, e->line_vbo);
+	glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)total_verts * 6 * sizeof(GLfloat)), lv, GL_STATIC_DRAW);
+	free(lv);
 	return XR_SUCCESS;
 }
 
@@ -439,6 +505,20 @@ render_view(Engine *e, uint32_t eye, const XrCompositionLayerProjectionView *lay
 	glVertexAttribPointer((GLuint)e->a_color, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat),
 	                      (const void *)(3 * sizeof(GLfloat)));
 	glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, 0);
+
+	/* XR-P2FIX10: 画判定标尺线框。identity model(线框顶点已是世界坐标, 原点=头部),
+	 * 复用同一 shader, MVP 直接用 vp(无 model 变换), GL_LINES 线框。 */
+	mat4_identity(model);
+	mat4_mul(mvp, vp, model);
+	glUniformMatrix4fv(e->u_mvp, 1, GL_FALSE, mvp);
+	glBindBuffer(GL_ARRAY_BUFFER, e->line_vbo);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	glEnableVertexAttribArray((GLuint)e->a_pos);
+	glVertexAttribPointer((GLuint)e->a_pos, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat), (const void *)0);
+	glEnableVertexAttribArray((GLuint)e->a_color);
+	glVertexAttribPointer((GLuint)e->a_color, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(GLfloat),
+	                      (const void *)(3 * sizeof(GLfloat)));
+	glDrawArrays(GL_LINES, 0, e->line_count);
 
 	xrReleaseSwapchainImage(sw->handle, NULL);
 }
