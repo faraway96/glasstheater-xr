@@ -153,8 +153,17 @@ jobs:
           ! grep -n "u_compute_distortion_cardboard(&d->cardboard.values\[view\], u, v, result)" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "#define CV10_P34 0.0594f" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "#define CV10_B 0.032f" monado/src/xrt/drivers/android/cv10_hmd.c
-          grep -n "u_device_rotation_right" monado/src/xrt/drivers/android/cv10_hmd.c
-          grep -n "u_device_rotation_left" monado/src/xrt/drivers/android/cv10_hmd.c
+          # 面板朝向必须"左眼 +90 / 右眼 -90"。旧的只断言两个名字都出现过,
+          # 符号/左右反了也能通过 —— 正是这样让"画面整体旋转 90 度"进了产物
+          # (2026-10-20 Wolvic 镜下实测文字竖排)。
+          #   u_device_rotation_left  = [[0,-1],[1,0]] = +90  <- 左眼用它
+          #   u_device_rotation_right = [[0, 1],[-1,0]] = -90  <- 右眼用它
+          # 与壳层权威定义一致: VrGlRenderer.java sbRotL=+90 / sbRotR=-90。
+          grep -nE "views\[0\]\.rot[[:space:]]*=[[:space:]]*u_device_rotation_left;" monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -nE "views\[1\]\.rot[[:space:]]*=[[:space:]]*u_device_rotation_right;" monado/src/xrt/drivers/android/cv10_hmd.c
+          # 反向断言: 绝不能是反的那一种组合
+          ! grep -nE "views\[0\]\.rot[[:space:]]*=[[:space:]]*u_device_rotation_right;" monado/src/xrt/drivers/android/cv10_hmd.c
+          ! grep -nE "views\[1\]\.rot[[:space:]]*=[[:space:]]*u_device_rotation_left;" monado/src/xrt/drivers/android/cv10_hmd.c
           ! grep -n "cv10_rotate_mesh_pos" monado/src/xrt/drivers/android/cv10_hmd.c
           # ---------- P9: Kotlin 断言禁用(修 Wolvic R8 崩溃) ----------
           for f in \

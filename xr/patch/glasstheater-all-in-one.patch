@@ -1412,10 +1412,10 @@ index 0000000..a93eb64
 +}
 diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
 new file mode 100644
-index 0000000..78fe8d4
+index 0000000..686312a
 --- /dev/null
 +++ b/src/xrt/drivers/android/cv10_hmd.c
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,660 @@
 +// Copyright 2026, GlassTheater project.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
@@ -1591,13 +1591,26 @@ index 0000000..78fe8d4
 +		return;
 +	}
 +
-+	/* Physical mounting: left +90, right -90. Monado's naming refers to the
-+	 * direction the rows run, so +90/-90 map to right/left respectively;
-+	 * sign convention verified against the shell's rollImg above. */
-+	parts->views[0].rot = u_device_rotation_right;
-+	parts->views[1].rot = u_device_rotation_left;
++	/* Physical mounting: LEFT panel +90, RIGHT panel -90.
++	 *
++	 * The two names are easy to get backwards, so spell out the actual
++	 * matrices from u_device.c:
++	 *   u_device_rotation_left  = [[0,-1],[1,0]]  = +90 deg (CCW)
++	 *   u_device_rotation_right = [[0, 1],[-1,0]] = -90 deg (CW)
++	 * Note the name describes the *mounting hole*, not the sign: "left"
++	 * carries the POSITIVE angle. Verified against the shell, which is the
++	 * authority here because it was tuned on-lens:
++	 *   VrGlRenderer.java: sbRotL = 90 + rotX  (left eye,  +90)
++	 *                      sbRotR = -90 + rotX (right eye, -90)
++	 * A first version of this function used right/left instead of
++	 * left/right, which flipped the sign on BOTH eyes and rotated the
++	 * whole stereo image by 90 deg on-lens (Wolvic rendered sideways).
++	 *
++	 * views[0] is the LEFT eye, views[1] the RIGHT eye. */
++	parts->views[0].rot = u_device_rotation_left;  // left eye,  +90
++	parts->views[1].rot = u_device_rotation_right; // right eye, -90
 +
-+	CV10_INFO(d, "panel orientation applied: eye0 +90 (right), eye1 -90 (left)");
++	CV10_INFO(d, "panel orientation applied: eye0 +90 (left), eye1 -90 (right)");
 +}
 +
 +/*
