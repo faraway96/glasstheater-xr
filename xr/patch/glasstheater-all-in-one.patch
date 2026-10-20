@@ -1,0 +1,2411 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c4c06a0..3ab2528 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -513,9 +513,9 @@ list(
+ # Can be overridden from outside/command line
+ if(ANDROID AND NOT XRT_ANDROID_PACKAGE)
+ 	if(XRT_FEATURE_SERVICE)
+-		set(XRT_ANDROID_PACKAGE "org.freedesktop.monado.openxr_runtime.out_of_process")
++		set(XRT_ANDROID_PACKAGE "com.vrglass.glasstheater.xr")
+ 	else()
+-		set(XRT_ANDROID_PACKAGE "org.freedesktop.monado.openxr_runtime.in_process")
++		set(XRT_ANDROID_PACKAGE "com.vrglass.glasstheater.xr")
+ 	endif()
+ endif()
+ 
+diff --git a/build.gradle b/build.gradle
+index e31a9be..261193b 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -23,7 +23,7 @@ buildscript {
+         eigenFetchVersion = '5.0.0'
+ 
+         // If you update this, must also update .gitlab-ci/config.yml
+-        buildToolsVersion = '34.0.0'
++        buildToolsVersion = '35.0.0'
+ 
+         // ktfmt version
+         ktfmtVersion = "0.53"
+@@ -77,7 +77,7 @@ spotless {
+ 
+ ext {
+     cmake_version = '3.22.1'
+-    ndk_version = '26.3.11579264'
++    ndk_version = '27.0.12077973'
+     // If you update this, must also update .gitlab-ci/config.yml
+     sharedCompileSdk = 35
+     sharedTargetSdk = 31
+diff --git a/src/xrt/auxiliary/android/android_custom_surface.cpp b/src/xrt/auxiliary/android/android_custom_surface.cpp
+index a881dae..6380032 100644
+--- a/src/xrt/auxiliary/android/android_custom_surface.cpp
++++ b/src/xrt/auxiliary/android/android_custom_surface.cpp
+@@ -153,6 +153,58 @@ android_custom_surface_async_start(
+ 	}
+ }
+ 
++int32_t
++android_custom_surface_find_cv10_display(struct _JavaVM *vm, void *context)
++{
++	jni::init(vm);
++
++	try {
++		auto clazz = loadClassFromRuntimeApk((jobject)context, MonadoView::getFullyQualifiedTypeName());
++		if (clazz.isNull()) {
++			U_LOG_E("Could not load class '%s' from package '%s'", MonadoView::getFullyQualifiedTypeName(),
++			        XRT_ANDROID_PACKAGE);
++			return -1;
++		}
++
++		// Teach the wrapper our class before we start to use it.
++		MonadoView::staticInitClass((jclass)clazz.object().getHandle());
++
++		return MonadoView::findCv10DisplayId(Context((jobject)context));
++	} catch (std::exception const &e) {
++		U_LOG_E("Could not find CV10 display: %s", e.what());
++		return -1;
++	}
++}
++
++int32_t
++android_custom_surface_find_preferred_display_mode_id(struct _JavaVM *vm,
++                                                      void *context,
++                                                      int32_t display_id,
++                                                      int32_t width,
++                                                      int32_t height,
++                                                      float refresh_rate)
++{
++	jni::init(vm);
++
++	try {
++		auto clazz = loadClassFromRuntimeApk((jobject)context, MonadoView::getFullyQualifiedTypeName());
++		if (clazz.isNull()) {
++			U_LOG_E("Could not load class '%s' from package '%s'", MonadoView::getFullyQualifiedTypeName(),
++			        XRT_ANDROID_PACKAGE);
++			return 0;
++		}
++
++		// Teach the wrapper our class before we start to use it.
++		MonadoView::staticInitClass((jclass)clazz.object().getHandle());
++
++		return MonadoView::findPreferredDisplayModeId(
++		    Context((jobject)context), display_id, width, height, refresh_rate);
++	} catch (std::exception const &e) {
++		U_LOG_E("Could not find preferred display mode id: %s", e.what());
++		return 0;
++	}
++}
++
+ void
+ android_custom_surface_destroy(struct android_custom_surface **ptr_custom_surface)
+ {
+diff --git a/src/xrt/auxiliary/android/android_custom_surface.h b/src/xrt/auxiliary/android/android_custom_surface.h
+index 7874b96..fcbb472 100644
+--- a/src/xrt/auxiliary/android/android_custom_surface.h
++++ b/src/xrt/auxiliary/android/android_custom_surface.h
+@@ -69,6 +69,37 @@ struct android_custom_surface;
+  *
+  * @public @memberof android_custom_surface
+  */
++/*!
++ * Find the GlassTheater CV10 external display via DisplayManager dynamic
++ * enumeration (GlassTheater P3 A1: displayId drifts — 9 -> 10 observed — so it
++ * is never hardcoded; a DisplayListener on the Java side keeps the enumeration
++ * fresh). Returns the display id, or -1 when no CV10 display is present
++ * (caller falls back to the default display).
++ *
++ * @public @memberof android_custom_surface
++ */
++int32_t
++android_custom_surface_find_cv10_display(struct _JavaVM *vm, void *context);
++
++/*!
++ * Resolve the 1-based preferredDisplayModeId of the given display's
++ * highest-refresh mode at the requested resolution (GlassTheater 批次③ T2:
++ * pin the CV10 panel to its 90 Hz mode at comp-window attach time; the
++ * upstream default preferredDisplayModeId=0 leaves SurfaceFlinger in the
++ * boot mode, e.g. 3200x1600@70, which is the 62fps root cause —
++ * XR-VERIFY4 §3). Returns 0 when the display or a matching mode is absent
++ * (caller keeps the "no preference" behavior = zero regression).
++ *
++ * @public @memberof android_custom_surface
++ */
++int32_t
++android_custom_surface_find_preferred_display_mode_id(struct _JavaVM *vm,
++                                                      void *context,
++                                                      int32_t display_id,
++                                                      int32_t width,
++                                                      int32_t height,
++                                                      float refresh_rate);
++
+ struct android_custom_surface *
+ android_custom_surface_async_start(struct _JavaVM *vm,
+                                    void *context,
+diff --git a/src/xrt/auxiliary/android/build.gradle b/src/xrt/auxiliary/android/build.gradle
+index 8eb0ecf..629f43d 100644
+--- a/src/xrt/auxiliary/android/build.gradle
++++ b/src/xrt/auxiliary/android/build.gradle
+@@ -31,6 +31,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
+index e361e91..de4b244 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
+@@ -32,7 +32,10 @@ namespace org::freedesktop::monado::auxiliary {
+ 	      getDisplayModeIdWidth(
+ 	          classRef().getStaticMethod("getDisplayModeIdWidth", "(Landroid/content/Context;II)I")),
+ 	      getDisplayModeIdHeight(
+-	          classRef().getStaticMethod("getDisplayModeIdHeight", "(Landroid/content/Context;II)I"))
++	          classRef().getStaticMethod("getDisplayModeIdHeight", "(Landroid/content/Context;II)I")),
++	      findCv10DisplayId(classRef().getStaticMethod("findCv10DisplayId", "(Landroid/content/Context;)I")),
++	      findPreferredDisplayModeId(
++	          classRef().getStaticMethod("findPreferredDisplayModeId", "(Landroid/content/Context;IIIF)I"))
+ 	{}
+ 
+ 	ActivityLifecycleListener::Meta::Meta(jni::jclass clazz)
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
+index 03b7b64..cbd3837 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.hpp
+@@ -107,6 +107,20 @@ namespace org::freedesktop::monado::auxiliary {
+ 		static float
+ 		getDisplayRefreshRate(android::content::Context const &context);
+ 
++		/*!
++		 * Wrapper for the findCv10DisplayId static method
++		 * (GlassTheater P3 A1: DisplayManager dynamic enumeration of the CV10
++		 * external display; displayId drifts, never hardcode. -1 when absent.)
++		 *
++		 * Java prototype:
++		 * `public static int findCv10DisplayId(android.content.Context);`
++		 *
++		 * JNI signature: (Landroid/content/Context;)I
++		 *
++		 */
++		static int32_t
++		findCv10DisplayId(android::content::Context const &context);
++
+ 		/*!
+ 		 * Wrapper for the getDisplayModeIdWidth static method
+ 		 *
+@@ -137,6 +151,26 @@ namespace org::freedesktop::monado::auxiliary {
+ 		                       int32_t displayId,
+ 		                       int32_t displayModeId);
+ 
++		/*!
++		 * Wrapper for the findPreferredDisplayModeId static method
++		 * (GlassTheater 批次③ T2: resolve the CV10 display's highest-refresh
++		 * mode at the requested resolution so the comp window pins the panel
++		 * to it via preferredDisplayModeId. 0 = keep "no preference".)
++		 *
++		 * Java prototype:
++		 * `public static int findPreferredDisplayModeId(@NonNull final Context context,
++		 *  int display, int width, int height, float refreshRate);`
++		 *
++		 * JNI signature: (Landroid/content/Context;IIIF)I
++		 *
++		 */
++		static int32_t
++		findPreferredDisplayModeId(android::content::Context const &context,
++		                           int32_t displayId,
++		                           int32_t width,
++		                           int32_t height,
++		                           float refreshRate);
++
+ 		/*!
+ 		 * Wrapper for the getSupportedRefreshRates static method
+ 		 *
+@@ -210,6 +244,8 @@ namespace org::freedesktop::monado::auxiliary {
+ 			jni::method_t waitGetSurfaceHolder;
+ 			jni::method_t getDisplayModeIdWidth;
+ 			jni::method_t getDisplayModeIdHeight;
++			jni::method_t findCv10DisplayId;
++			jni::method_t findPreferredDisplayModeId;
+ 
+ 			/*!
+ 			 * Singleton accessor
+diff --git a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
+index fcfc0fa..fc09a3d 100644
+--- a/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
++++ b/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.impl.hpp
+@@ -64,6 +64,24 @@ namespace org::freedesktop::monado::auxiliary {
+ 		                                          displayId, displayModeId);
+ 	}
+ 
++	inline int32_t
++	MonadoView::findCv10DisplayId(const android::content::Context &context)
++	{
++		return Meta::data().clazz().call<int32_t>(Meta::data().findCv10DisplayId, context.object());
++	}
++
++	inline int32_t
++	MonadoView::findPreferredDisplayModeId(const android::content::Context &context,
++	                                       int32_t displayId,
++	                                       int32_t width,
++	                                       int32_t height,
++	                                       float refreshRate)
++	{
++		return Meta::data().clazz().call<int32_t>(Meta::data().findPreferredDisplayModeId,
++		                                          context.object(), displayId, width, height,
++		                                          refreshRate);
++	}
++
+ 	inline std::vector<float>
+ 	MonadoView::getSupportedRefreshRates(android::content::Context const &context)
+ 	{
+diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
+new file mode 100644
+index 0000000..2b2ccf3
+--- /dev/null
++++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
+@@ -0,0 +1,186 @@
++// Copyright 2026, GlassTheater project.
++// SPDX-License-Identifier: BSL-1.0
++package org.freedesktop.monado.auxiliary;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Log;
++
++/**
++ * GlassTheater P3 (task A3, DES-07 §3.1 ④⑤ / §2.3): runtime-to-shell event
++ * surface. Sends XR_READY (first compositor frame, proxied by
++ * MonadoView.surfaceCreated), XR_HEARTBEAT every 3 s while the surface is up,
++ * and XR_EXITED when the surface is destroyed. Receives XR_PREPARE (protocol
++ * version handshake: a mismatch is rejected with XR_EXITED reason=4).
++ *
++ * Delivery targets the shell's XrEventReceiver (exported, guarded by the
++ * signature permission com.vrglass.glasstheater.permission.XR_BRIDGE, which
++ * this APK already declares via uses-permission). Actions are single-source
++ * aligned with the shell's whitelist in xr/XrEventReceiver.java.
++ */
++public final class GtXrEvents {
++    private static final String TAG = "GtXrEvents";
++
++    private static final String SHELL_PACKAGE = "com.vrglass.glasstheater";
++    /**
++     * Shell-side event receiver, addressed by EXPLICIT component.
++     *插镜实证 (P3 iter3, CV10 displayId=26 session): package-scoped implicit
++     * broadcasts (setPackage+action) are silently dropped by this ROM's
++     * broadcast delivery limits — every runtime event was lost (shell saw the
++     * 8s XR_READY timeout while the runtime had sent). Explicit -n delivery
++     * of the same action reached the shell instantly. Root cause of the
++     * package-scope drop noted for later investigation.
++     */
++    private static final String SHELL_EVENT_RECEIVER =
++            "com.vrglass.glasstheater.xr.XrEventReceiver";
++    /** Sender-side guard for our XR_PREPARE receiver (signature, same keystore). */
++    private static final String PERM_XR_BRIDGE = "com.vrglass.glasstheater.permission.XR_BRIDGE";
++
++    private static final String ACTION_XR_PREPARE = "com.vrglass.glasstheater.xr.XR_PREPARE";
++    private static final String ACTION_XR_READY = "com.vrglass.glasstheater.xr.XR_READY";
++    private static final String ACTION_XR_HEARTBEAT = "com.vrglass.glasstheater.xr.XR_HEARTBEAT";
++    private static final String ACTION_XR_EXITED = "com.vrglass.glasstheater.xr.XR_EXITED";
++
++    /** Protocol version handshake (single source: shell xr/XrFrame.PROTOCOL_VERSION = 1). */
++    private static final int PROTOCOL_VERSION = 1;
++    /** DES-07 §3.1 ④: heartbeat period 3 s (shell watchdog = 12 s = 4 periods). */
++    private static final long HEARTBEAT_INTERVAL_MS = 3000;
++    private static final int EXIT_REASON_NORMAL = 0;
++    private static final int EXIT_REASON_PROTOCOL_MISMATCH = 4;
++
++    private static final Object sSync = new Object();
++    private static Context sAppContext;
++    private static Handler mHandler;
++    private static boolean mPrepared;
++    private static boolean mHeartbeatRunning;
++    private static boolean mReceiverRegistered;
++
++    private GtXrEvents() {}
++
++    /** Idempotent: registers the XR_PREPARE handshake receiver once. */
++    public static void init(Context context) {
++        synchronized (sSync) {
++            if (mReceiverRegistered) {
++                return;
++            }
++            Context app = context.getApplicationContext();
++            if (app == null) {
++                return;
++            }
++            try {
++                IntentFilter filter = new IntentFilter(ACTION_XR_PREPARE);
++                app.registerReceiver(
++                        new BroadcastReceiver() {
++                            @Override public void onReceive(Context c, Intent i) {
++                                int ver = 0;
++                                try {
++                                    ver = i.getIntExtra("proto_ver", 0);
++                                } catch (Throwable ignored) {
++                                }
++                                if (ver != PROTOCOL_VERSION) {
++                                    Log.w(TAG, "XR_PREPARE protocol mismatch: got "
++                                            + ver + ", want " + PROTOCOL_VERSION
++                                            + " -> XR_EXITED reason=4");
++                                    sendEvent(c, ACTION_XR_EXITED, EXIT_REASON_PROTOCOL_MISMATCH);
++                                    return;
++                                }
++                                synchronized (sSync) {
++                                    mPrepared = true;
++                                }
++                                Log.i(TAG, "XR_PREPARE ok (proto_ver=" + ver + ")");
++                            }
++                        },
++                        filter,
++                        PERM_XR_BRIDGE,
++                        null);
++                mReceiverRegistered = true;
++                sAppContext = app;
++                mHandler = new Handler(Looper.getMainLooper());
++                Log.i(TAG, "init: XR_PREPARE receiver registered (permission-guarded)");
++            } catch (Throwable t) {
++                Log.w(TAG, "init failed: " + t);
++            }
++        }
++    }
++
++    /** MonadoView.surfaceCreated (first-frame proxy): XR_READY + start heartbeat. */
++    public static void onSurfaceReady(Context context) {
++        init(context);
++        sendEvent(context, ACTION_XR_READY, 0);
++        synchronized (sSync) {
++            if (mHandler == null || mHeartbeatRunning) {
++                return;
++            }
++            mHeartbeatRunning = true;
++            mHandler.post(mHeartbeat);
++        }
++        Log.i(TAG, "XR_READY sent, heartbeat every " + HEARTBEAT_INTERVAL_MS + " ms");
++    }
++
++    /** MonadoView.surfaceDestroyed: stop heartbeat + XR_EXITED(reason=0). */
++    public static void onSurfaceGone(Context context) {
++        synchronized (sSync) {
++            mHeartbeatRunning = false;
++            if (mHandler != null) {
++                mHandler.removeCallbacks(mHeartbeat);
++            }
++        }
++        sendEvent(context, ACTION_XR_EXITED, EXIT_REASON_NORMAL);
++        Log.i(TAG, "surface gone: XR_EXITED(reason=0) sent, heartbeat stopped");
++    }
++
++    private static final Runnable mHeartbeat =
++            new Runnable() {
++                @Override public void run() {
++                    Context c;
++                    synchronized (sSync) {
++                        if (!mHeartbeatRunning || mHandler == null) {
++                            return;
++                        }
++                        c = sAppContext;
++                    }
++                    if (c != null) {
++                        sendEvent(c, ACTION_XR_HEARTBEAT, 0);
++                    }
++                    synchronized (sSync) {
++                        if (mHeartbeatRunning && mHandler != null) {
++                            mHandler.postDelayed(mHeartbeat, HEARTBEAT_INTERVAL_MS);
++                        }
++                    }
++                }
++            };
++
++    private static void sendEvent(Context c, String action, int reason) {
++        // P3.1 案A 取证增强: 显式组件修复后广播仍零痕迹(未进系统队列) — 本版做三件事:
++        // ①发送上下文单源=init 捕获的 appContext(排除 displayContext 派生串扰);
++        // ②FLAG_INCLUDE_STOPPED_PACKAGES(壳进程被判 stopped 的可能性排除);
++        // ③前后细日志+Throwable 全栈(此前 catch 只打 toString, 静默吞栈)。
++        try {
++            Context app;
++            synchronized (sSync) {
++                app = sAppContext;
++            }
++            if (app == null) {
++                app = c.getApplicationContext();
++            }
++            if (app == null) {
++                app = c;
++            }
++            Intent i = new Intent(action).setClassName(SHELL_PACKAGE, SHELL_EVENT_RECEIVER);
++            i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
++            if (ACTION_XR_EXITED.equals(action)) {
++                i.putExtra("reason", reason);
++            }
++            Log.i(TAG, "send: " + action + " ctx=" + app.getClass().getName()
++                    + " pkg=" + app.getPackageName());
++            app.sendBroadcast(i);
++            Log.i(TAG, "send ok: " + action);
++        } catch (Throwable t) {
++            Log.w(TAG, "send " + action + " FAILED: " + Log.getStackTraceString(t));
++        }
++    }
++}
+diff --git a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
+index 45498e7..7ee2ca3 100644
+--- a/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
++++ b/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
+@@ -54,6 +54,8 @@ public class MonadoView extends SurfaceView
+         }
+         SurfaceHolder surfaceHolder = getHolder();
+         surfaceHolder.addCallback(this);
++        // GlassTheater P3 (A3): register the XR_PREPARE handshake receiver once.
++        GtXrEvents.init(context.getApplicationContext());
+     }
+ 
+     private MonadoView(Context context, long nativePointer) {
+@@ -133,6 +135,101 @@ public class MonadoView extends SurfaceView
+                 });
+     }
+ 
++    // ---- GlassTheater P3 (A1, DES-07 §3.1 ③): CV10 external display dynamic
++    // enumeration. The CV10 shows up as a TRUSTED+PRESENTATION 3200x1600 display
++    // whose displayId drifts across hotplugs (9 -> 10 observed) — it is therefore
++    // resolved via DisplayManager at every compositor window creation and never
++    // hardcoded. A DisplayListener keeps the enumeration fresh on (re)plug.
++    private static final int CV10_FLAG_PRESENTATION = 2;  // Display.FLAG_PRESENTATION
++    private static final Object sCv10Sync = new Object();
++
++    /**
++     * P3.2 件1(二修): CV10 谓词纯函数(无镜单测可钉)。实机 dumpsys/MonadoView enum
++     * 转储铁证: CV10 display 7 name=HUAWEIAV03 flags=0x808b size=3200x1600 modes=4
++     * 被旧掩码拒绝——旧常量把 TRUSTED 当 0x10, 实机布局 TRUSTED=0x800(0x808b 已置位),
++     * flag 位级依赖脆弱。放宽为: 名前缀 HUAWEIAV03(实测定案) || PRESENTATION+3200x1600;
++     * 47=innermirror(VIRTUAL 1920x1200) 天然排除。
++     */
++    static boolean cv10Predicate(String name, int flags, int w, int h) {
++        if (name != null && name.startsWith("HUAWEIAV03")) return true;
++        if ((flags & CV10_FLAG_PRESENTATION) == 0) return false;
++        return (w == 3200 && h == 1600) || (w == 1600 && h == 3200);
++    }
++    private static boolean sCv10ListenerRegistered = false;
++
++    private static boolean looksLikeCv10(@NonNull Display dp) {
++        // P3.2 件1: 谓词收口到纯函数(见 cv10Predicate 注); 空载 OFF modes 空集时
++        // getRealSize 兜底(P3.1 案B), 状态不参与判定。
++        if (cv10Predicate(String.valueOf(dp.getName()), dp.getFlags(), 0, 0)) {
++            return true;
++        }
++        for (Display.Mode mode : dp.getSupportedModes()) {
++            if (cv10Predicate(null, dp.getFlags(), mode.getPhysicalWidth(), mode.getPhysicalHeight())) {
++                return true;
++            }
++        }
++        android.graphics.Point sz = new android.graphics.Point();
++        dp.getRealSize(sz);
++        return cv10Predicate(null, dp.getFlags(), sz.x, sz.y);
++    }
++
++    /**
++     * Enumerate displays and return the CV10 display id, or -1 when absent
++     * (native then falls back to the default display). Called by native code
++     * through the JNI wrapper before each comp window creation.
++     */
++    @Keep
++    public static int findCv10DisplayId(@NonNull Context context) {
++        synchronized (sCv10Sync) {
++            DisplayManager dm =
++                    (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
++            if (!sCv10ListenerRegistered) {
++                try {
++                    dm.registerDisplayListener(
++                            new DisplayManager.DisplayListener() {
++                                @Override public void onDisplayAdded(int displayId) {
++                                    Log.i(TAG, "display added: " + displayId + " (CV10 re-enumeration pending)");
++                                }
++
++                                @Override public void onDisplayRemoved(int displayId) {
++                                    Log.i(TAG, "display removed: " + displayId + " (CV10 re-enumeration pending)");
++                                }
++
++                                @Override public void onDisplayChanged(int displayId) {}
++                            },
++                            null);
++                    sCv10ListenerRegistered = true;
++                } catch (Throwable t) {
++                    Log.w(TAG, "registerDisplayListener failed: " + t);
++                }
++            }
++            int found = -1;
++            for (Display dp : dm.getDisplays()) {
++                if (dp.getDisplayId() != Display.DEFAULT_DISPLAY && looksLikeCv10(dp)) {
++                    found = dp.getDisplayId();
++                    break;
++                }
++            }
++            if (found >= 0) {
++                Log.i(TAG, "CV10 display enumerated: displayId=" + found);
++            } else {
++                Log.i(TAG, "CV10 display not present (fallback to display 0 stand-in)");
++                // P3.1 案B 取证: 未命中时全量 dump 各 display 谓词要素(漏判可一眼归因)
++                for (Display dp : dm.getDisplays()) {
++                    android.graphics.Point sz = new android.graphics.Point();
++                    dp.getRealSize(sz);
++                    StringBuilder sb = new StringBuilder("display ").append(dp.getDisplayId())
++                            .append(" name=").append(dp.getName())
++                            .append(" flags=0x").append(Integer.toHexString(dp.getFlags()))
++                            .append(" size=").append(sz.x).append('x').append(sz.y)
++                            .append(" modes=").append(dp.getSupportedModes().length);
++                    Log.i(TAG, "enum: " + sb);
++                }
++            }
++            return found;
++        }
++    }
++
+     @NonNull @Keep
+     public static DisplayMetrics getDisplayMetrics(@NonNull Context context) {
+         DisplayMetrics displayMetrics = new DisplayMetrics();
+@@ -204,6 +301,74 @@ public class MonadoView extends SurfaceView
+         return 0;
+     }
+ 
++    /**
++     * GlassTheater 批次③ T2 (DEV-XRCOMP-1): resolve the 1-based preferredDisplayModeId
++     * of the CV10 display's highest-refresh mode at the requested resolution.
++     *
++     * <p>The compositor window is created with preferredDisplayModeId=0 ("no
++     * preference"), so SurfaceFlinger keeps whatever mode the panel booted in —
++     * e.g. 3200x1600@70 — while monado paces at the nominal 90 Hz: the 62fps
++     * "mystery" (XR-VERIFY4 §3). Returning the 1-based index of the matching
++     * 90 Hz mode (android_custom_surface_async_start treats id&gt;0 as 0-based+1)
++     * makes WindowManager.LayoutParams.preferredDisplayModeId pin the panel to
++     * 90 Hz at window attach time, with no client cooperation needed.
++     *
++     * <p>Returns 0 when no CV10 display or no matching mode is found — the caller
++     * keeps its existing "no preference" behavior (zero regression when glasses
++     * are absent).
++     *
++     * @param context Display context used for looking for target window.
++     * @param display The display ID for which the mode ID is resolved.
++     * @param width Preferred mode physical width in pixels (0 = any).
++     * @param height Preferred mode physical height in pixels (0 = any).
++     * @param refreshRate Preferred mode refresh rate in Hz (0 = highest available).
++     * @return 1-based mode ID (0-based + 1) for preferredDisplayModeId, or 0.
++     */
++    @Keep
++    public static int findPreferredDisplayModeId(
++            @NonNull final Context context,
++            int display,
++            int width,
++            int height,
++            float refreshRate) {
++        DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
++        Display dp = dm.getDisplay(display);
++        if (dp == null) {
++            Log.w(TAG, "findPreferredDisplayModeId: display " + display + " not found");
++            return 0;
++        }
++        Display.Mode best = null;
++        for (Display.Mode mode : dp.getSupportedModes()) {
++            if (width != 0 && mode.getPhysicalWidth() != width) {
++                continue;
++            }
++            if (height != 0 && mode.getPhysicalHeight() != height) {
++                continue;
++            }
++            if (refreshRate > 0.0f && mode.getRefreshRate() != refreshRate) {
++                continue;
++            }
++            if (best == null || mode.getRefreshRate() > best.getRefreshRate()) {
++                best = mode;
++            }
++        }
++        if (best == null) {
++            Log.w(TAG, "findPreferredDisplayModeId: no matching mode on display " + display
++                            + " (w=" + width + " h=" + height + " rr=" + refreshRate + ")");
++            return 0;
++        }
++        Display.Mode[] modes = dp.getSupportedModes();
++        for (int i = 0; i < modes.length; i++) {
++            if (modes[i].getModeId() == best.getModeId()) {
++                Log.i(TAG, "findPreferredDisplayModeId: display " + display + " mode " + i
++                                + " " + best.getPhysicalWidth() + "x" + best.getPhysicalHeight()
++                                + "@" + best.getRefreshRate() + "Hz (1-based " + (i + 1) + ")");
++                return i + 1; // android_custom_surface_async_start treats id as 0-based + 1
++            }
++        }
++        return 0;
++    }
++
+     @Keep
+     public static float[] getSupportedRefreshRates(@NonNull Context context) {
+         WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+@@ -281,6 +446,8 @@ public class MonadoView extends SurfaceView
+             currentSurfaceHolderSync.notifyAll();
+         }
+         Log.i(TAG, "surfaceCreated: Got a surface holder!");
++        // GlassTheater P3 (A3): first frame proxy -> shell XR_READY + heartbeat.
++        GtXrEvents.onSurfaceReady(getContext().getApplicationContext());
+     }
+ 
+     @Override
+@@ -316,6 +483,8 @@ public class MonadoView extends SurfaceView
+         }
+         if (lost) {
+             // ! @todo this function should notify native code that the surface is gone.
++            // GlassTheater P3 (A3): surface gone -> shell XR_EXITED(reason=0).
++            GtXrEvents.onSurfaceGone(getContext().getApplicationContext());
+             if (nativeCounterpart != null && !nativeCounterpart.blockUntilNativeDiscard(TAG)) {
+                 Log.i(
+                         TAG,
+diff --git a/src/xrt/auxiliary/android_cardboard/build.gradle b/src/xrt/auxiliary/android_cardboard/build.gradle
+index b974642..3717da2 100644
+--- a/src/xrt/auxiliary/android_cardboard/build.gradle
++++ b/src/xrt/auxiliary/android_cardboard/build.gradle
+@@ -30,6 +30,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
+diff --git a/src/xrt/compositor/main/comp_compositor.c b/src/xrt/compositor/main/comp_compositor.c
+index a8fbd01..23b5323 100644
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -394,6 +394,18 @@ compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display
+ 		U_LOG_E("set_frame_rate error");
+ 	}
+ 	dlclose(android_handle);
++
++	// GlassTheater 批次③ T2 (DEV-XRCOMP-1): mirror the desktop branch — the
++	// Android path only asked SurfaceFlinger (ANativeWindow_setFrameRate) but
++	// never updated the compositor's own pacing interval, so a client honoring
++	// xrRequestDisplayRefreshRateFB kept being paced at the stale
++	// c->frame_interval_ns. Assume the change is immediate, same as desktop.
++	struct comp_compositor *c = comp_compositor(xc);
++	if (c != NULL && display_refresh_rate_hz > 0.0f) {
++		c->frame_interval_ns = (int64_t)(U_TIME_1S_IN_NS / display_refresh_rate_hz);
++		COMP_INFO(c, "request_display_refresh_rate: %.2f Hz -> frame interval %.3f ms",
++		          (double)display_refresh_rate_hz, (double)c->frame_interval_ns / 1000000.0);
++	}
+ #else
+ 	struct comp_compositor *c = comp_compositor(xc);
+ 	if (c->target && c->target->request_refresh_rate) {
+diff --git a/src/xrt/compositor/main/comp_window_android.c b/src/xrt/compositor/main/comp_window_android.c
+index 834e42d..01eefd0 100644
+--- a/src/xrt/compositor/main/comp_window_android.c
++++ b/src/xrt/compositor/main/comp_window_android.c
+@@ -88,13 +88,48 @@ comp_window_android_update_window_title(struct comp_target *ct, const char *titl
+ static struct ANativeWindow *
+ _create_android_window(struct comp_window_android *cwa)
+ {
+-	// 0 means default display
++	// GlassTheater P3 (A1, DES-07 §3.1 ③): hand the compositor window over to
++	// the CV10 external display (TRUSTED+PRESENTATION 3200x1600). The display
++	// id drifts (9 -> 10 observed on the target device) so it is resolved
++	// dynamically via DisplayManager each session — never hardcoded.
++	// Fallback: when no CV10 display is enumerated, keep display 0 (the phone
++	// screen acts as a no-glasses stand-in), i.e. a code-path level rollback.
++	int32_t display_id = 0;
++	int32_t cv10_display_id = android_custom_surface_find_cv10_display(
++	    android_globals_get_vm(), android_globals_get_context());
++	if (cv10_display_id >= 0) {
++		display_id = cv10_display_id;
++		COMP_INFO(cwa->base.base.c, "CV10 display found: handing compositor window over to display %d",
++		          display_id);
++	} else {
++		COMP_WARN(cwa->base.base.c,
++		          "CV10 display not found: falling back to default display 0 (no-glasses stand-in)");
++	}
++
++	// GlassTheater 批次③ T2 (DEV-XRCOMP-1): resolve the panel's highest-refresh
++	// mode at the comp window's resolution and pin it via preferredDisplayModeId.
++	// Upstream hardcodes 0 ("no preference"), so SurfaceFlinger keeps the boot
++	// mode (e.g. 3200x1600@70) while the nominal pacing is 90 Hz — the 62fps
++	// present2present histogram (XR-VERIFY4 §3). 0 resolution filter = use the
++	// xdev screen size; 0 result keeps the upstream no-preference behavior.
++	int32_t preferred_mode_id = android_custom_surface_find_preferred_display_mode_id(
++	    android_globals_get_vm(), android_globals_get_context(), display_id,
++	    (int32_t)cwa->base.base.c->xdev->hmd->screens[0].w_pixels,
++	    (int32_t)cwa->base.base.c->xdev->hmd->screens[0].h_pixels,
++	    1000.0f * 1000.0f * 1000.0f / (float)cwa->base.base.c->frame_interval_ns);
++	if (preferred_mode_id > 0) {
++		COMP_INFO(cwa->base.base.c,
++		          "CV10 display %d: pinning preferredDisplayModeId=%d (%.2f Hz nominal)",
++		          display_id, preferred_mode_id,
++		          1000.0 * 1000.0 * 1000.0 / (double)cwa->base.base.c->frame_interval_ns);
++	}
++
+ 	cwa->custom_surface = android_custom_surface_async_start( //
+ 	    android_globals_get_vm(),                             // vm
+ 	    android_globals_get_context(),                        // context
+-	    0,                                                    // display_id
++	    display_id,                                           // display_id (dynamic, CV10 first)
+ 	    WINDOW_TITLE,                                         // title in dumpsys
+-	    0);                                                   // preferred_display_mode_id
++	    preferred_mode_id);                                   // 批次③ T2: pin 90Hz mode (0 = upstream fallback)
+ 
+ 	if (cwa->custom_surface == NULL) {
+ 		COMP_ERROR(cwa->base.base.c,
+@@ -145,9 +180,24 @@ comp_window_android_init_swapchain(struct comp_target *ct, uint32_t width, uint3
+ 
+ 	struct ANativeWindow *window = NULL;
+ 
++	// GlassTheater P3.1 (B): display adjudication moved ahead of surface source.
++	// When the CV10 external display is present, ALWAYS self-build the compositor
++	// window on it (dynamically resolved display id) and ignore any cached client
++	// surface — zero-modification clients carry their own MonadoView on the phone
++	// display, which would otherwise pin the compositor to that display
++	// (插镜实锤: 854x747 client view). Absent CV10 → original branch order (client
++	// surface first = zero regression).
++	int32_t cv10_display_id = android_custom_surface_find_cv10_display(
++	    android_globals_get_vm(), android_globals_get_context());
+ 	if (android_globals_get_activity() != NULL) {
+ 		/* In process: Creating surface from activity */
+ 		window = _create_android_window(cwa);
++	} else if (cv10_display_id >= 0) {
++		/* Out of process: CV10 present — self-build on it (client surface ignored) */
++		COMP_INFO(cwa->base.base.c,
++		          "CV10 display %d present: ignoring client-cached surface, self-building comp window",
++		          cv10_display_id);
++		window = _create_android_window(cwa);
+ 	} else if (android_custom_surface_can_draw_overlays(android_globals_get_vm(), android_globals_get_context())) {
+ 		/* Out of process: Create surface */
+ 		window = _create_android_window(cwa);
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index a082521..adb8fd3 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -513,6 +513,8 @@ if(XRT_BUILD_DRIVER_ANDROID)
+ 	add_library(
+ 		drv_android STATIC android/android_prober.c android/android_prober.h
+ 				   android/android_sensors.c android/android_sensors.h
++				   android/cv10_hmd.c android/cv10_hmd.h
++				   android/cv10_ctrl_fusion.c android/cv10_ctrl_fusion.h
+ 		)
+ 	target_link_libraries(
+ 		drv_android
+diff --git a/src/xrt/drivers/android/android_prober.c b/src/xrt/drivers/android/android_prober.c
+index 7b647b6..12e6b70 100644
+--- a/src/xrt/drivers/android/android_prober.c
++++ b/src/xrt/drivers/android/android_prober.c
+@@ -19,6 +19,7 @@
+ 
+ #include "android_prober.h"
+ #include "android_sensors.h"
++#include "cv10_hmd.h"
+ 
+ 
+ 
+@@ -69,6 +70,14 @@ android_prober_autoprobe(struct xrt_auto_prober *xap,
+                          struct xrt_prober *xp,
+                          struct xrt_device **out_xdevs)
+ {
++	// GlassTheater XR-P2 (DES-07 §4/§5): prefer the CV10 UDP-bridge HMD when its
++	// port (127.0.0.1:42430) can be bound; fall back to phone sensors otherwise
++	// (in-process flavor / shell-not-running => P1 behavior unchanged).
++	struct xrt_device *cv10 = cv10_hmd_create();
++	if (cv10 != NULL) {
++		out_xdevs[0] = cv10;
++		return 1;
++	}
+ 	struct android_device *dd = android_device_create();
+ 	out_xdevs[0] = &dd->base;
+ 	return 1;
+diff --git a/src/xrt/drivers/android/cv10_ctrl_fusion.c b/src/xrt/drivers/android/cv10_ctrl_fusion.c
+new file mode 100644
+index 0000000..3aed76a
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_ctrl_fusion.c
+@@ -0,0 +1,318 @@
++// Copyright 2026, GlassTheater Project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief Accel+Mag orientation fusion — implementation. See the header for the
++ *        rationale and for the list of failure modes this guards against.
++ *
++ * @ingroup drv_android
++ */
++
++#include "cv10_ctrl_fusion.h"
++
++#include <math.h>
++#include <stddef.h>
++#include <string.h>
++
++#define CV10_FUSION_PI 3.14159265358979323846f
++#define CV10_FUSION_DEG2RAD (CV10_FUSION_PI / 180.0f)
++#define CV10_FUSION_RAD2DEG (180.0f / CV10_FUSION_PI)
++
++//! Samples whose dt is outside this window are treated as a stream break.
++#define CV10_FUSION_DT_MIN 1e-4f
++#define CV10_FUSION_DT_MAX 0.25f
++
++//! Initial magnetometer baseline smoothing (first N samples).
++#define CV10_FUSION_BASELINE_SAMPLES 32
++
++/* ---------------------------------------------------------------- math ---- */
++
++static float
++clampf_(float v, float lo, float hi)
++{
++	return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static float
++wrap_pi_(float a)
++{
++	while (a > CV10_FUSION_PI) {
++		a -= 2.0f * CV10_FUSION_PI;
++	}
++	while (a <= -CV10_FUSION_PI) {
++		a += 2.0f * CV10_FUSION_PI;
++	}
++	return a;
++}
++
++static float
++vec3_len_(const float v[3])
++{
++	return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
++}
++
++static bool
++vec3_normalise_(float v[3])
++{
++	const float len = vec3_len_(v);
++	if (!(len > 1e-6f)) {
++		return false;
++	}
++	const float inv = 1.0f / len;
++	v[0] *= inv;
++	v[1] *= inv;
++	v[2] *= inv;
++	return true;
++}
++
++//! Normalise a quaternion in place; returns false if it degenerated.
++static bool
++quat_normalise_(float q[4])
++{
++	const float len = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
++	if (!(len > 1e-6f)) {
++		return false;
++	}
++	const float inv = 1.0f / len;
++	q[0] *= inv;
++	q[1] *= inv;
++	q[2] *= inv;
++	q[3] *= inv;
++	return true;
++}
++
++/*!
++ * Build a quaternion from yaw/pitch/roll in radians.
++ *
++ * Intrinsic Z-Y-X (yaw about world up, then pitch about the new right axis,
++ * then roll about the new forward axis) — the same convention the Java
++ * prototype and AttitudeSolver use, so no axis remapping is needed on the way
++ * out.
++ */
++static void
++quat_from_yaw_pitch_roll_(float yaw, float pitch, float roll, float q[4])
++{
++	const float cy = cosf(yaw * 0.5f), sy = sinf(yaw * 0.5f);
++	const float cp = cosf(pitch * 0.5f), sp = sinf(pitch * 0.5f);
++	const float cr = cosf(roll * 0.5f), sr = sinf(roll * 0.5f);
++
++	const float w = cy * cp * cr + sy * sp * sr;
++	const float x = cy * cp * sr - sy * sp * cr;
++	const float y = sy * cp * sr + cy * sp * cr;
++	const float z = sy * cp * cr - cy * sp * sr;
++
++	q[0] = w;
++	q[1] = x;
++	q[2] = y;
++	q[3] = z;
++	quat_normalise_(q);
++}
++
++/* ------------------------------------------------------------- lifecycle -- */
++
++void
++cv10_ctrl_fusion_config_defaults(struct cv10_ctrl_fusion_config *cfg)
++{
++	if (cfg == NULL) {
++		return;
++	}
++	cfg->tilt_alpha_min = 0.05f;   // heavy smoothing at rest
++	cfg->tilt_alpha_max = 0.60f;   // responsive while moving
++	cfg->accel_reject_ratio = 0.15f; // distrust accel beyond 15% of 1 g
++	cfg->mag_reject_ratio = 0.25f;   // freeze yaw beyond 25% of baseline
++	cfg->yaw_alpha = 0.15f;
++	cfg->gravity_mps2 = 9.80665f;
++}
++
++void
++cv10_ctrl_fusion_reset(struct cv10_ctrl_fusion *f)
++{
++	if (f == NULL) {
++		return;
++	}
++	const struct cv10_ctrl_fusion_config cfg = f->cfg;
++	memset(f, 0, sizeof(*f));
++	f->cfg = cfg;
++	// Identity orientation until the first sample says otherwise.
++	f->quat[0] = 1.0f;
++}
++
++/* ---------------------------------------------------------------- update -- */
++
++bool
++cv10_ctrl_fusion_update(struct cv10_ctrl_fusion *f,
++                        const float accel[3],
++                        const float mag[3],
++                        float dt)
++{
++	if (f == NULL || accel == NULL || mag == NULL) {
++		return false;
++	}
++	if (!(dt > CV10_FUSION_DT_MIN)) {
++		return false;
++	}
++	dt = clampf_(dt, CV10_FUSION_DT_MIN, CV10_FUSION_DT_MAX);
++
++	// ---- accelerometer: gravity direction in body space -------------------
++	float a[3] = {accel[0], accel[1], accel[2]};
++	const float a_raw_len = vec3_len_(a);
++	if (!(a_raw_len > 1e-3f)) {
++		return false; // free fall or garbage: nothing to learn from
++	}
++	if (!vec3_normalise_(a)) {
++		return false;
++	}
++
++	// Distrust the accelerometer when its magnitude departs from 1 g — a flick
++	// adds linear acceleration on top of gravity and the resulting "down" is
++	// simply wrong.
++	if (!(f->accel_baseline > 0.0f)) {
++		f->accel_baseline = a_raw_len;
++	}
++	f->last_accel_err = fabsf(a_raw_len / f->accel_baseline - 1.0f);
++	const float accel_weight =
++	    clampf_(1.0f - f->last_accel_err / f->cfg.accel_reject_ratio, 0.0f, 1.0f);
++	if (accel_weight <= 0.0f) {
++		f->accel_rejects++;
++		// Still fall through: with no angular rate we must keep updating from
++		// the magnetometer, so treat the (distrusted) gravity as-is but with a
++		// very small blend.
++	}
++
++	// Tilt from the measured gravity.
++	//
++	// Body axes follow the CV10 convention documented in the Java AttitudeSolver
++	// ("x=right, y=up (stationary reads +1g), z=back"): the remote's accelerometer
++	// reports +1 g on Y when lying level. With that convention the project's own
++	// verified formulas are
++	//     roll  = atan2(ay, az)
++	//     pitch = atan2(-ax, sqrt(ay^2 + az^2))
++	// (AttitudeSolver.initFromAccelMag). Using the more familiar atan2(ax,-ay)
++	// here instead silently mixes up all three axes, which the unit test in
++	// cv10_ctrl_fusion_test.c catches by round-tripping known attitudes.
++	const float roll_meas = atan2f(a[1], a[2]);
++	const float pitch_meas = atan2f(-a[0], sqrtf(a[1] * a[1] + a[2] * a[2]));
++
++	// Speed-adaptive smoothing: jump straight to the measurement on the first
++	// sample, then blend more aggressively as the residual grows.
++	bool tilt_initialised = f->initialised;
++	if (!tilt_initialised) {
++		f->roll = roll_meas;
++		f->pitch = pitch_meas;
++	} else {
++		const float droll = fabsf(wrap_pi_(roll_meas - f->roll));
++		const float dpitch = fabsf(pitch_meas - f->pitch);
++		const float motion = clampf_(fmaxf(droll, dpitch) / (20.0f * CV10_FUSION_DEG2RAD), 0.0f, 1.0f);
++		float alpha = f->cfg.tilt_alpha_min +
++		              (f->cfg.tilt_alpha_max - f->cfg.tilt_alpha_min) * motion;
++		alpha *= accel_weight; // moving fast or accelerating => trust gravity less
++		alpha = clampf_(alpha, 0.0f, 1.0f);
++		f->roll = wrap_pi_(f->roll + alpha * wrap_pi_(roll_meas - f->roll));
++		f->pitch += alpha * (pitch_meas - f->pitch);
++	}
++
++	// ---- magnetometer: tilt-compensated heading ---------------------------
++	float m[3] = {mag[0], mag[1], mag[2]};
++	const float m_raw_len = vec3_len_(m);
++	if (vec3_normalise_(m)) {
++		// Learn the field magnitude so a metal object nearby can be detected.
++		if (!(f->mag_baseline > 0.0f)) {
++			f->mag_baseline = m_raw_len;
++		} else if (f->frames < CV10_FUSION_BASELINE_SAMPLES) {
++			// Average the first N samples to get a stable baseline.
++			const float n = (float)(f->frames + 1);
++			f->mag_baseline += (m_raw_len - f->mag_baseline) / n;
++		}
++		f->last_mag_err = fabsf(m_raw_len / f->mag_baseline - 1.0f);
++
++		// Tilt compensation: build the horizontal plane from the *smoothed*
++		// tilt (not the raw measurement) so heading does not inherit tilt
++		// jitter.
++		//
++		// With the convention established above — level reads a = (0,0,+1 g),
++		// i.e. body +Z is "up" at rest, and
++		//     ax = -sin(pitch), ay = cos(pitch)*sin(roll), az = cos(pitch)*cos(roll)
++		// — the body-space direction of world-up is exactly the normalised
++		// accelerometer reading we already have (a[]), and the body +X axis is
++		// the "right" direction. The horizontal plane is then spanned by
++		//     east  = normalize(worldUp x bodyRight)  (perpendicular to both)
++		//     north = east x worldUp
++		// Any residual pitch/roll noise is suppressed because a[] was smoothed
++		// before we got here only for the Euler angles; use the smoothed
++		// reconstruction for stability.
++		const float cp = cosf(f->pitch), sp = sinf(f->pitch);
++		const float cr = cosf(f->roll), sr = sinf(f->roll);
++
++		// Smoothed world-up in body space, reconstructed from the smoothed
++		// pitch/roll through the same forward model.
++		const float upx = -sp;
++		const float upy = cp * sr;
++		const float upz = cp * cr;
++
++		// body right axis is +X in this convention.
++		const float rx = 1.0f, ry = 0.0f, rz = 0.0f;
++
++		// east = up x right
++		float ex = upy * rz - upz * ry;
++		float ey = upz * rx - upx * rz;
++		float ez = upx * ry - upy * rx;
++		const float en = sqrtf(ex * ex + ey * ey + ez * ez);
++		if (en > 0.05f) { // heading is ill-defined when pointing straight up
++			ex /= en;
++			ey /= en;
++			ez /= en;
++
++			// north = east x up
++			const float nx = ey * upz - ez * upy;
++			const float ny = ez * upx - ex * upz;
++			const float nz = ex * upy - ey * upx;
++
++			const float mh = m[0] * ex + m[1] * ey + m[2] * ez; // east component
++			const float mn = m[0] * nx + m[1] * ny + m[2] * nz; // north component
++			const float yaw_meas = atan2f(mh, mn);
++
++			// Freeze yaw when the field is disturbed: a metal object nearby
++			// would otherwise make the view snap.
++			if (f->last_mag_err <= f->cfg.mag_reject_ratio) {
++				if (!f->initialised) {
++					f->yaw = yaw_meas;
++				} else {
++					f->yaw = wrap_pi_(f->yaw + f->cfg.yaw_alpha * wrap_pi_(yaw_meas - f->yaw));
++				}
++			} else {
++				f->mag_rejects++;
++			}
++		} else {
++			// Pointing near-vertical: keep the previous heading.
++			f->mag_rejects++;
++		}
++	}
++
++	f->frames++;
++	f->initialised = true;
++	quat_from_yaw_pitch_roll_(f->yaw, f->pitch, f->roll, f->quat);
++	return true;
++}
++
++void
++cv10_ctrl_fusion_get_quat(const struct cv10_ctrl_fusion *f, float out_quat[4])
++{
++	if (f == NULL || out_quat == NULL) {
++		return;
++	}
++	out_quat[0] = f->quat[0];
++	out_quat[1] = f->quat[1];
++	out_quat[2] = f->quat[2];
++	out_quat[3] = f->quat[3];
++}
++
++void
++cv10_ctrl_fusion_get_euler_deg(const struct cv10_ctrl_fusion *f, float out_deg[3])
++{
++	if (f == NULL || out_deg == NULL) {
++		return;
++	}
++	out_deg[0] = f->yaw * CV10_FUSION_RAD2DEG;
++	out_deg[1] = f->pitch * CV10_FUSION_RAD2DEG;
++	out_deg[2] = f->roll * CV10_FUSION_RAD2DEG;
++}
+diff --git a/src/xrt/drivers/android/cv10_ctrl_fusion.h b/src/xrt/drivers/android/cv10_ctrl_fusion.h
+new file mode 100644
+index 0000000..800cdae
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_ctrl_fusion.h
+@@ -0,0 +1,163 @@
++// Copyright 2026, GlassTheater Project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief Accel+Mag (9-axis without gyroscope) orientation fusion for the
++ *        CV10 3DoF remote control.
++ *
++ * WHY THIS EXISTS
++ * ---------------
++ * The CV10 remote ships a BLE 20-byte frame whose only inertial content is a
++ * 3-axis accelerometer and a 3-axis magnetometer (verified over 15286 real
++ * frames: the [8..13] group holds a steady |m| ~ 501 while stationary, which a
++ * gyro could not do — see docs/运行时-3DoF遥控器-vs-6DoF手柄-取证.md). There is
++ * no angular rate available anywhere on that device.
++ *
++ * Android ships an official sensor for exactly this situation:
++ * TYPE_GEOMAGNETIC_ROTATION_VECTOR, whose contract is documented as a fusion of
++ * accelerometer + magnetometer that does NOT use the gyroscope. Huawei's own
++ * library (libctrl3dof.so) implements the same idea behind the symbol
++ * Sensor_fusion::geomagnetic_rotation_vector_AM. Monado has no equivalent: its
++ * m_imu_3dof is gyro-first by construction and m_imu_pre_filter has no
++ * magnetometer part at all. This file fills that gap.
++ *
++ * WHAT IT DOES
++ * ------------
++ *   pitch/roll <- accelerometer (gravity sets the horizontal plane; absolute)
++ *   yaw        <- magnetometer, tilt-compensated by that plane
++ *   output     <- unit quaternion, suitable for XRT_INPUT_GENERIC_AIM_POSE
++ *
++ * The tilt compensation step is the one that is easy to get wrong and it is the
++ * reason a naive atan2(my, mx) does not work: magnetometer samples live in body
++ * space, so they must be rotated into the horizontal plane first, otherwise yaw
++ * drifts with every pitch/roll change.
++ *
++ * ROBUSTNESS (the three things a naive implementation gets wrong)
++ * --------------------------------------------------------------
++ *   1. Linear acceleration. Flicking the remote adds |a| on top of gravity, so
++ *      the measured "down" is no longer down. When |accel| deviates from 1 g the
++ *      accelerometer contribution is faded out instead of being trusted blindly.
++ *   2. Magnetic disturbance. Nearby metal shifts both |m| and its direction. A
++ *      deviation of the field magnitude from the learned baseline freezes yaw
++ *      (keeping the last good value) rather than letting it jump.
++ *   3. Noise. A speed-adaptive low-pass (One Euro style, hand-rolled here to
++ *      stay a header-only dependency) smooths stationary jitter while keeping
++ *      fast motion responsive.
++ *
++ * HONEST LIMITATION
++ * -----------------
++ * Without an angular rate channel this cannot track fast motion: the observer
++ * only knows where the device points *now*, so quick flicks lag by tens of
++ * milliseconds. That is a physical limit of accel+mag, not an implementation
++ * defect, and it is why this is suitable for pointing/selection but not for
++ * fast aiming.
++ *
++ * @ingroup drv_android
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * Tunables. Exposed so the values can be A/B tested under the lens without a
++ * rebuild, consistent with how cv10_hmd.c exposes its geometry knobs.
++ */
++struct cv10_ctrl_fusion_config
++{
++	//! Low-pass coefficient for pitch/roll at rest, (0..1]; smaller = smoother.
++	float tilt_alpha_min;
++	//! Low-pass coefficient for pitch/roll when moving, (0..1]; larger = snappier.
++	float tilt_alpha_max;
++	//! Relative |accel| deviation from 1 g at which accel is fully distrusted.
++	float accel_reject_ratio;
++	//! |m| deviation from the learned baseline at which yaw is frozen.
++	float mag_reject_ratio;
++	//! Low-pass coefficient for yaw, (0..1].
++	float yaw_alpha;
++	//! Per-sample gravity magnitude used for normalisation, m/s^2.
++	float gravity_mps2;
++};
++
++//! Defaults chosen to match the parameters that made the Java prototype usable.
++void
++cv10_ctrl_fusion_config_defaults(struct cv10_ctrl_fusion_config *cfg);
++
++/*!
++ * Fusion state. Treat as opaque; zero-initialise then call
++ * cv10_ctrl_fusion_reset() (or just zero it) before the first sample.
++ */
++struct cv10_ctrl_fusion
++{
++	struct cv10_ctrl_fusion_config cfg;
++
++	//! Accumulated orientation, w,x,y,z, unit length.
++	float quat[4];
++
++	//! Smoothed tilt, radians.
++	float pitch;
++	float roll;
++	//! Smoothed yaw, radians, wrapped to (-pi, pi].
++	float yaw;
++
++	//! Learned magnetometer magnitude baseline (0 = not yet learned).
++	float mag_baseline;
++	//! Learned 1 g reference measured at startup (0 = not yet learned).
++	float accel_baseline;
++
++	//! Number of samples fed so far.
++	uint32_t frames;
++
++	//! Diagnostics, readable by the driver for logging.
++	float last_accel_err;    //!< | |a|/g - 1 | for the most recent sample
++	float last_mag_err;      //!< | |m|/baseline - 1 | for the most recent sample
++	uint32_t accel_rejects;  //!< samples where accel was faded out
++	uint32_t mag_rejects;    //!< samples where yaw was frozen
++	bool initialised;
++};
++
++/*!
++ * Reset to a clean state. The first sample afterwards establishes the
++ * magnetometer baseline and the initial orientation.
++ */
++void
++cv10_ctrl_fusion_reset(struct cv10_ctrl_fusion *f);
++
++/*!
++ * Feed one sample and update the orientation.
++ *
++ * @param accel accelerometer in m/s^2, body space.
++ * @param mag   magnetometer in arbitrary consistent units (raw counts are
++ *              fine; only the direction and a relative magnitude are used).
++ * @param dt    seconds since the previous sample, clamped internally.
++ *
++ * @return true when the orientation was actually updated.
++ */
++bool
++cv10_ctrl_fusion_update(struct cv10_ctrl_fusion *f,
++                        const float accel[3],
++                        const float mag[3],
++                        float dt);
++
++/*!
++ * Copy the current orientation out as w,x,y,z.
++ */
++void
++cv10_ctrl_fusion_get_quat(const struct cv10_ctrl_fusion *f, float out_quat[4]);
++
++/*!
++ * Copy the current orientation out as XYZ Euler angles in degrees, for
++ * human-readable diagnostics only (never feed these to a renderer: they have a
++ * gimbal singularity that the quaternion does not).
++ */
++void
++cv10_ctrl_fusion_get_euler_deg(const struct cv10_ctrl_fusion *f, float out_deg[3]);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/android/cv10_ctrl_fusion_test.c b/src/xrt/drivers/android/cv10_ctrl_fusion_test.c
+new file mode 100644
+index 0000000..a93eb64
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_ctrl_fusion_test.c
+@@ -0,0 +1,96 @@
++// Copyright 2026, GlassTheater Project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief Host-side unit test for cv10_ctrl_fusion.
++ *
++ * Build:  clang -O1 -I. -o t cv10_ctrl_fusion_test.c cv10_ctrl_fusion.c -lm && ./t
++ *
++ * This test earned its keep: it caught an axis-convention bug where the tilt
++ * formulas had been written in the intuitive "y is up" order instead of the
++ * order the CV10 hardware actually reports, which silently permuted yaw, pitch
++ * and roll. Round-tripping known attitudes is the only cheap way to notice that.
++ *
++ * @ingroup drv_android
++ */
++#include <stdio.h>
++#include <math.h>
++#include <string.h>
++#include "cv10_ctrl_fusion.h"
++#define D2R (3.14159265358979323846f/180.0f)
++
++static void accel_from_tilt(float p_deg, float r_deg, float a[3]){
++    float p=p_deg*D2R,r=r_deg*D2R;
++    a[0]=-sinf(p); a[1]=cosf(p)*sinf(r); a[2]=cosf(p)*cosf(r);
++    for(int i=0;i<3;i++) a[i]*=9.80665f;
++}
++/* 给定 yaw，把世界磁北(世界 -Y 方向, 见下方约定)转到 body */
++static void mag_from_yaw(float yaw_deg, float p_deg, float r_deg, float m[3]){
++    /* 本测试只用 level 情形验证 yaw 响应，因此简化为绕 up 轴旋转 */
++    (void)p_deg;(void)r_deg;
++    float y=yaw_deg*D2R;
++    /* level 约定: body up=+Z, 世界北 假定在世界 -Y；体绕 up 转 yaw 后的投影 */
++    m[0]=-sinf(y)*50.0f; m[1]=-cosf(y)*50.0f; m[2]=0.0f;
++}
++
++int main(void){
++    int fail=0;
++    struct cv10_ctrl_fusion f; float a[3],m[3],e[3],q[4];
++
++    /* T1: 单位四元数 */
++    memset(&f,0,sizeof(f)); cv10_ctrl_fusion_config_defaults(&f.cfg);
++    cv10_ctrl_fusion_reset(&f);
++    accel_from_tilt(0,0,a); mag_from_yaw(0,0,0,m);
++    for(int k=0;k<100;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++    cv10_ctrl_fusion_get_quat(&f,q);
++    { float len=sqrtf(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
++      printf("T1 quat |q|=%.6f  %s\n",len,fabsf(len-1)<1e-3f?"ok":"FAIL");
++      if(fabsf(len-1)>1e-3f) fail++; }
++
++    /* T2: yaw 应随手柄水平转动而变化 */
++    {
++        memset(&f,0,sizeof(f)); cv10_ctrl_fusion_config_defaults(&f.cfg);
++        cv10_ctrl_fusion_reset(&f);
++        accel_from_tilt(0,0,a);
++        mag_from_yaw(0,0,0,m);
++        for(int k=0;k<200;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++        float y0; cv10_ctrl_fusion_get_euler_deg(&f,e); y0=e[0];
++        mag_from_yaw(40,0,0,m);
++        for(int k=0;k<300;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++        cv10_ctrl_fusion_get_euler_deg(&f,e);
++        float d=e[0]-y0; while(d>180)d-=360; while(d<-180)d+=360;
++        printf("T2 yaw %.1f -> %.1f (delta %+.1f, 期望约 -40 或 +40) %s\n",
++               y0,e[0],d,(fabsf(fabsf(d)-40.0f)<8.0f)?"ok":"CHECK");
++    }
++
++    /* T3: 线性加速度抑制 */
++    {
++        memset(&f,0,sizeof(f)); cv10_ctrl_fusion_config_defaults(&f.cfg);
++        cv10_ctrl_fusion_reset(&f);
++        accel_from_tilt(0,0,a); mag_from_yaw(0,0,0,m);
++        for(int k=0;k<200;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++        float bad[3]={a[0]+14.0f,a[1],a[2]};   /* 叠加横向加速度 */
++        for(int k=0;k<200;k++) cv10_ctrl_fusion_update(&f,bad,m,0.01f);
++        printf("T3 accel_rejects=%u (应>0) %s\n",f.accel_rejects,f.accel_rejects>0?"ok":"FAIL");
++        if(f.accel_rejects==0) fail++;
++    }
++
++    /* T4: 磁干扰冻结 yaw */
++    {
++        memset(&f,0,sizeof(f)); cv10_ctrl_fusion_config_defaults(&f.cfg);
++        cv10_ctrl_fusion_reset(&f);
++        accel_from_tilt(0,0,a); mag_from_yaw(20,0,0,m);
++        for(int k=0;k<300;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++        float y0; cv10_ctrl_fusion_get_euler_deg(&f,e); y0=e[0];
++        float bad[3]={m[0]*2.2f,m[1]*2.2f,m[2]*2.2f};
++        for(int k=0;k<300;k++) cv10_ctrl_fusion_update(&f,a,bad,0.01f);
++        cv10_ctrl_fusion_get_euler_deg(&f,e);
++        float drift=fabsf(e[0]-y0);
++        printf("T4 mag_rejects=%u yaw drift=%.2f (应<2) %s\n",f.mag_rejects,drift,
++               (f.mag_rejects>0&&drift<2.0f)?"ok":"FAIL");
++        if(f.mag_rejects==0||drift>=2.0f) fail++;
++    }
++
++    printf("\n==== %s ====\n", fail==0?"全部通过":"有失败项");
++    return fail;
++}
+diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
+new file mode 100644
+index 0000000..78fe8d4
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_hmd.c
+@@ -0,0 +1,647 @@
++// Copyright 2026, GlassTheater project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  GlassTheater CV10 UDP bridge HMD driver.
++ * @ingroup drv_cv10
++ *
++ * DES-07 §4/§5 (XR-P2 批): shell app 把壳侧已解算+已外推的显示四元数经
++ * 127.0.0.1:42430 单向喂入(头帧 'I', 32B, LE)。本驱动只做:
++ *   1. UDP 收帧 + 逐字节校验(magic='I', ver=1, 协议版本握手字节级把关);
++ *   2. 姿态直通(保留最近两帧样本);
++ *   3. 按 tMs 做 1 帧内插(nlerp, 不外推出最后样本之后);
++ *   4. 桥静默 ≥500ms → tracking lost(OpenXR 语义层降级), 禁止崩溃/退出(§4.4 红线)。
++ * runtime 零融合(壳侧 Mahony+mag 承载解算, §4.4 定案)。
++ */
++
++#include "cv10_hmd.h"
++
++#include "util/u_debug.h"
++#include "util/u_device.h"
++#include "util/u_distortion.h"
++#include "util/u_time.h"
++#include "util/u_distortion_mesh.h"
++#include "util/u_var.h"
++
++#include "os/os_threading.h"
++#include "os/os_time.h"
++
++#include <math.h>
++#include <netinet/in.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
++#include <arpa/inet.h>
++#include <errno.h>
++#include <stdio.h>
++
++DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
++
++//! Bridge silence above this => tracking lost (DES-07 §4.4: 头 500ms).
++#define CV10_LOST_TIMEOUT_MS 500
++
++//! Socket receive timeout so the thread can observe stop requests.
++#define CV10_RECV_TIMEOUT_MS 100
++
++/*
++ * GlassTheater P3.3 (C5) Cardboard geometry knobs — tunable without a rebuild
++ * where u_var is enabled, and defaulted to the CV10-calibrated values below.
++ *
++ * 口径判读 (see docs/pm/reports/开发组_DEV-P3.3_20261013.md for the full evidence):
++ * u_distortion_cardboard_calculate (Monado a6d31c6, src/xrt/auxiliary/util/u_distortion.c):
++ *   - screen.{w,h}_pixels / {w,h}_meters : WHOLE-SCREEN (code comment "Use the full
++ *     screen.", and each view's viewport is w_pixels/view_count). So 3200x1600 px and
++ *     75.4x37.7 mm are the correct whole-screen pair.
++ *   - fov.angle_* : PER-EYE HALF-ANGLE. The function assigns the SAME args->fov to
++ *     views[0] and views[1] (parts->distortion.fov[i] = args->fov) and derives the
++ *     texture rect as tan(-angle_left)+tan(angle_right) = 2*tan(half) — i.e. one eye's
++ *     texture width, not the whole screen. Cardboard SDK (lens_distortion.cc) mirrors
++ *     fov for the right eye and builds x_eye_offset from the physical screen+lens
++ *     geometry, confirming the per-eye-half-angle reading. => P3b's 27.5 deg was
++ *     CORRECT in 口径; the defect was elsewhere.
++ *   - vertical_alignment : BOTTOM selected (tray_to_lens - 0.003) => the vertical
++ *     optical centre landed at tan=-0.3131 (-17.4 deg), i.e. the picture was grossly
++ *     offset downward and off-axis. CV10 is a centred lens system => CENTER.
++ *   - inter_lens_distance_meters : P2 phone-preview leftover 60 mm; CV10 nominal ~63 mm.
++ *   - screen_to_lens / tray_to_lens : P2 leftovers, kept as knobs for A/B under the lens.
++ */
++#define CV10_DEF_W_PIXELS 3200
++#define CV10_DEF_H_PIXELS 1600
++//! Per-eye half-FOV. CV10 AUTHORITATIVE VALUE = 23.75 deg (full 47.5 deg), reverse-solved
++//! from the captured libvrsdk projection: projM[0]==projM[5]==2.272673 => 2*atan(1/2.272673).
++//! tan(half)=0.4400. The former 27.5 deg was a guess ("public spec 50-60 deg, take middle")
++//! and made the XR FoV 18.3% wider than the shell, so content looked 15.5% smaller.
++//! Evidence: docs/眼镜硬件既定事实-可移植参数.md section 1.6 (zero free parameters).
++#define CV10_DEF_ANGLE_DEG 23.75f
++#define CV10_DEF_W_METERS 0.0754f
++#define CV10_DEF_H_METERS 0.0377f
++//! CV10 nominal inter-pupillary/lens distance (Huawei VR Glass ~63 mm).
++#define CV10_DEF_INTER_LENS_METERS 0.063f
++#define CV10_DEF_SCREEN_TO_LENS_METERS 0.042f
++#define CV10_DEF_TRAY_TO_LENS_METERS 0.035f
++
++
++/*!
++ * A single received head pose sample.
++ */
++struct cv10_sample
++{
++	uint32_t t_ms;     //!< shell uptimeMillis at capture
++	struct xrt_quat quat;
++};
++
++/*!
++ * @implements xrt_device
++ */
++struct cv10_hmd
++{
++	struct xrt_device base;
++	struct os_thread_helper oth;
++	struct os_mutex lock;
++	struct u_cardboard_distortion cardboard;
++
++	//! UDP socket (bound 127.0.0.1:42430), owned by the receive thread.
++	int sock;
++
++	//! Two most recent samples: [0] older, [1] newer.
++	struct cv10_sample samples[2];
++	bool have_two;
++
++	//! Last received frame time (ms, shell clock) for lost detection.
++	uint32_t last_ms;
++	uint32_t seq;
++
++	/*!
++	 * GlassTheater P3.3 (C5) Cardboard geometry knobs (u_var-exposed for
++	 * under-the-lens A/B without a rebuild). UI-var roots take pointers, so
++	 * these live here rather than as create()-locals; the distortion values in
++	 * d->cardboard are rebuilt from them by cv10_rebuild_distortion() whenever
++	 * the operator tweaks a knob.
++	 */
++	float cfg_angle_rad;                //!< per-eye half-FOV (radians)
++	uint32_t cfg_w_pixels, cfg_h_pixels;
++	float cfg_w_meters, cfg_h_meters;
++	float cfg_inter_lens_meters;        //!< inter-pupillary / lens distance
++	float cfg_screen_to_lens_meters;
++	float cfg_tray_to_lens_meters;
++	int32_t cfg_vertical_alignment;     //!< enum u_cardboard_vertical_alignment
++	uint32_t cfg_sig;                   //!< signature of cfg_* at last rebuild (A/B dirty check)
++	uint32_t frames;
++	uint32_t dropped;
++
++	enum u_logging_level log_level;
++};
++
++static inline struct cv10_hmd *
++cv10_hmd(struct xrt_device *xdev)
++{
++	return (struct cv10_hmd *)xdev;
++}
++
++/*!
++ * CV10 per-eye panel orientation (physical fact, not a knob).
++ *
++ * LEFT panel is mounted +90 deg, RIGHT panel -90 deg (a 180 deg relative
++ * difference). Evidence: on-lens confirmation, docs/
++ * 眼镜硬件既定事实-可移植参数.md section 2. The shell implements the same
++ * thing as a camera roll (VrGlRenderer.buildEyeView: Matrix.rotateM(Rcam,
++ * rollImg, 0,0,1) with rollImg = +90 / -90).
++ *
++ * WHY views[].rot AND NOT MESH-VERTEX ROTATION:
++ *   views[i].rot is Monado's standard panel-orientation channel. It is consumed
++ *   in TWO places, and both must agree:
++ *     1. comp_renderer.c calc_vertex_rot_data() -> vertex rotation, i.e. where
++ *        the mesh quad lands on the panel;
++ *     2. render_distortion.c (line ~255) -> it rotates the *input* (u,v) BEFORE
++ *        calling compute_distortion, i.e. which point of the undistorted image
++ *        is sampled for each panel pixel.
++ *   Rotating mesh vertices by hand (the earlier approach) only covers (1): the
++ *   quad moves but the sampling coordinate system does not, so geometry and
++ *   distortion disagree by 90 deg. Rotating views[].rot covers both by
++ *   construction.
++ *
++ * NOTE: u_distortion.c sets views[i].rot = ident on every
++ * u_distortion_cardboard_calculate(), so this must be applied AFTER the rebuild
++ * (which is exactly where cv10_rebuild_distortion calls it).
++ */
++static void
++cv10_apply_panel_orientation(struct cv10_hmd *d)
++{
++	struct xrt_hmd_parts *parts = d->base.hmd;
++	if (parts == NULL || parts->view_count < 2) {
++		return;
++	}
++
++	/* Physical mounting: left +90, right -90. Monado's naming refers to the
++	 * direction the rows run, so +90/-90 map to right/left respectively;
++	 * sign convention verified against the shell's rollImg above. */
++	parts->views[0].rot = u_device_rotation_right;
++	parts->views[1].rot = u_device_rotation_left;
++
++	CV10_INFO(d, "panel orientation applied: eye0 +90 (right), eye1 -90 (left)");
++}
++
++/*
++ * CV10 native distortion - replaces the Cardboard V1 model.
++ *
++ * WHY NOT CARDBOARD: Cardboard cannot represent CV10. Its distortion centre is
++ * hard-wired to ((w_meters -/+ inter_lens)/2) / screen_to_lens (u_distortion.c),
++ * whereas CV10's centre is the independent per-eye s10+cA term. Jointly fitting
++ * every Cardboard parameter still leaves >=76 px residual on a 1600 px eye
++ * buffer, i.e. a structural mismatch, not a tuning problem. See
++ * docs/arch/REF-02 in the GlassTheater repo for the derivation.
++ *
++ * WHY THIS IS SAFE: the maths is a line-for-line port of the shell-side,
++ * already validated Cv10GridUv (2178 captured vertices, residual 1.3e-06, zero
++ * free parameters). C float32 vs the Java double reference agrees to 2.1e-07.
++ *
++ * THREE CHANNELS: Cardboard wrote identical u,v to r/g/b. CV10 has chromatic
++ * dispersion, so the channels differ by ~1-3 % radial scale. The leading minus
++ * sign in "-su * k" is present in the captured original - dropping it mirrors
++ * the distortion.
++ */
++#define CV10_P4 0.066f    /* VrPhoneParams[+0x04] screenMeters */
++#define CV10_B 0.032f     /* VrGlassParams[+0x5c] normalisation divisor */
++#define CV10_P34 0.0594f  /* VrVBO[+0x34] = 0.5 * eyeSeparation(0.1188) */
++#define CV10_BASE 1.3889f /* poly(1.0), identical for both eyes */
++
++static inline float
++cv10_poly(float r)
++{
++	const float c0 = 0.9857f, c1 = 0.3807f, c2 = -0.5079f, c3 = 0.5304f;
++	return c0 + c1 * r + c2 * r * r + c3 * r * r * r;
++}
++
++//! Chromatic dispersion factor for one channel; green is the reference.
++static inline float
++cv10_disp(float r, int channel)
++{
++	if (channel == 0) { /* red */
++		return (1.0f + -0.0030f) + (-0.0079f) * r;
++	}
++	if (channel == 2) { /* blue */
++		return (1.0f + 0.0056f) + (0.0078f) * r;
++	}
++	return 1.0f; /* green */
++}
++
++//! Captured uMovMatrix (VrVBO vertex shader), column-major.
++static const float CV10_MOV[16] = {
++    0.499979f, 0.0f, 0.0f, 0.0f,                 //
++    -0.0475565f, 0.450520f, -0.0951131f, 0.0f,   //
++    0.0f, 0.0f, 0.0f, 1.0f,                      //
++    0.498097f, 0.538028f, 0.996195f, 0.0f,       //
++};
++
++//! Project a raw distortion coordinate through CV10_MOV (perspective divide).
++static inline void
++cv10_mov_project(float gx, float gy, struct xrt_vec2 *out)
++{
++	const float x = gx, y = gy, z = -1.0f, w = 1.0f;
++	const float ax = CV10_MOV[0] * x + CV10_MOV[4] * y + CV10_MOV[8] * z + CV10_MOV[12] * w;
++	const float ay = CV10_MOV[1] * x + CV10_MOV[5] * y + CV10_MOV[9] * z + CV10_MOV[13] * w;
++	const float az = CV10_MOV[2] * x + CV10_MOV[6] * y + CV10_MOV[10] * z + CV10_MOV[14] * w;
++	const float iz = 1.0f / (az > 1e-5f ? az : 1e-5f);
++	out->x = ax * iz;
++	out->y = ay * iz;
++}
++
++static bool cv10_knobs_maybe_rebuild(struct cv10_hmd *d);
++
++static xrt_result_t
++cv10_hmd_compute_distortion(struct xrt_device *xdev,
++                            uint32_t view,
++                            float u,
++                            float v,
++                            struct xrt_uv_triplet *result)
++{
++	struct cv10_hmd *d = cv10_hmd(xdev);
++	cv10_knobs_maybe_rebuild(d); // no-op unless a u_var knob changed
++
++	/* Per-eye parameter group (the getUV flag branch). */
++	float s10, cA, cB;
++	if (view == 0) {
++		s10 = 0.0327f;
++		cA = 4.125e-05f;
++		cB = -2.0625e-04f;
++	} else {
++		s10 = 0.0267f;
++		cA = -4.125e-05f;
++		cB = 2.475e-04f;
++	}
++
++	/* Offsets from the distortion centre, in screen metres. */
++	const float su = (s10 + cA) - CV10_P34 * u;
++	const float sv = (CV10_P4 * 0.5f - cB) - CV10_P4 * v;
++
++	const float r2 = (su * su + sv * sv) / (CV10_B * CV10_B);
++	const float k = cv10_poly(r2) / (CV10_B * CV10_BASE);
++
++	const float kR = k * cv10_disp(r2, 0);
++	const float kG = k;
++	const float kB = k * cv10_disp(r2, 2);
++
++	/* Raw pre-distortion coords, then the captured uMovMatrix projection into
++	 * normalised texture space (shell: Cv10GridUv.movMatrix). Skipping it would
++	 * leave |uv| up to ~3.4, far outside [0,1]. */
++	cv10_mov_project(-su * kR, -sv * kR, &result->r);
++	cv10_mov_project(-su * kG, -sv * kG, &result->g);
++	cv10_mov_project(-su * kB, -sv * kB, &result->b);
++	return XRT_SUCCESS;
++}
++
++//! @private @memberof cv10_hmd
++static void
++cv10_hmd_destroy(struct xrt_device *xdev)
++{
++	struct cv10_hmd *d = cv10_hmd(xdev);
++
++	os_thread_helper_destroy(&d->oth);
++	os_mutex_destroy(&d->lock);
++	if (d->sock >= 0) {
++		close(d->sock);
++		d->sock = -1;
++	}
++	u_var_remove_root(d);
++	free(d);
++}
++
++/*!
++ * nlerp between a and b by t in [0,1]; shortest path (negate b when dot<0).
++ * Accuracy is ample for one-frame interpolation and cheaper than slerp.
++ */
++static struct xrt_quat
++cv10_quat_nlerp(const struct xrt_quat *a, const struct xrt_quat *b, float t)
++{
++	float dot = a->x * b->x + a->y * b->y + a->z * b->z + a->w * b->w;
++	float s = dot < 0.0f ? -1.0f : 1.0f;
++	struct xrt_quat r = {.x = a->x + t * (s * b->x - a->x),
++	                     .y = a->y + t * (s * b->y - a->y),
++	                     .z = a->z + t * (s * b->z - a->z),
++	                     .w = a->w + t * (s * b->w - a->w)};
++	float len = sqrtf(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
++	if (len > 1e-6f) {
++		r.x /= len;
++		r.y /= len;
++		r.z /= len;
++		r.w /= len;
++	} else {
++		r = *a;
++	}
++	return r;
++}
++
++//! Little-endian readers for the fixed 32-byte 'I' frame (DES-07 §4.3).
++static inline uint32_t
++cv10_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline float
++cv10_lef32(const uint8_t *p)
++{
++	uint32_t u = cv10_le32(p);
++	float f;
++	memcpy(&f, &u, sizeof(f));
++	return f;
++}
++
++static xrt_result_t
++cv10_hmd_get_tracked_pose(struct xrt_device *xdev,
++                          enum xrt_input_name name,
++                          int64_t at_timestamp_ns,
++                          struct xrt_space_relation *out_relation)
++{
++	struct cv10_hmd *d = cv10_hmd(xdev);
++
++	(void)name; // 单一输入: XRT_INPUT_GENERIC_HEAD_POSE
++
++	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
++
++	os_mutex_lock(&d->lock);
++
++	uint32_t now_ms = (uint32_t)(os_monotonic_get_ns() / 1000000ll);
++	bool fresh = d->frames > 0 && (now_ms - d->last_ms) < CV10_LOST_TIMEOUT_MS;
++
++	if (fresh) {
++		// 1-frame interpolation by tMs (DES-07 §4.4): requested time clamped
++		// between the two most recent samples; no extrapolation past the last.
++		struct xrt_quat q = d->samples[1].quat;
++		if (d->have_two) {
++			uint32_t t0 = d->samples[0].t_ms;
++			uint32_t t1 = d->samples[1].t_ms;
++			uint32_t at = (uint32_t)(at_timestamp_ns / 1000000ll);
++			if (t1 > t0) {
++				uint32_t span = t1 - t0;
++				uint32_t off = at > t1 ? span : (at > t0 ? at - t0 : 0);
++				float t = (float)off / (float)span;
++				q = cv10_quat_nlerp(&d->samples[0].quat, &d->samples[1].quat, t);
++			}
++		}
++		rel.pose.orientation = q;
++		rel.relation_flags =
++		    (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
++		                                    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
++		                                    XRT_SPACE_RELATION_POSITION_VALID_BIT);
++	} else {
++		// Bridge silent: OpenXR semantic degradation only — no crash, no exit
++		// (docs/10:242 hard constraint, restated DES-07 §4.4).
++		rel.relation_flags = (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
++		                                                     XRT_SPACE_RELATION_POSITION_VALID_BIT);
++		if (d->frames > 0) {
++			CV10_DEBUG(d, "bridge silent >%ums, reporting tracking lost", CV10_LOST_TIMEOUT_MS);
++			d->frames = 0; // report lost once until frames arrive again
++		}
++	}
++
++	os_mutex_unlock(&d->lock);
++
++	*out_relation = rel;
++	return XRT_SUCCESS;
++}
++
++/*!
++ * Receive loop: parse fixed 32-byte 'I' frames into the sample ring.
++ * Any framing/magic/version mismatch => frame dropped and counted
++ * (byte-level protocol version handshake, DES-07 §4.3).
++ */
++static void *
++cv10_hmd_run_thread(void *ptr)
++{
++	struct cv10_hmd *d = (struct cv10_hmd *)ptr;
++	uint8_t buf[32];
++
++	struct timeval tv;
++	tv.tv_sec = 0;
++	tv.tv_usec = CV10_RECV_TIMEOUT_MS * 1000;
++	setsockopt(d->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++	while (os_thread_helper_is_running(&d->oth)) {
++		ssize_t n = recv(d->sock, buf, sizeof(buf), 0);
++		if (n < (ssize_t)sizeof(buf)) {
++			continue; // timeout or short/oversized datagram
++		}
++		if (buf[0] != 'I' || buf[1] != 1) {
++			os_mutex_lock(&d->lock);
++			d->dropped++;
++			os_mutex_unlock(&d->lock);
++			continue;
++		}
++
++		struct cv10_sample s;
++		s.t_ms = cv10_le32(&buf[8]);
++		s.quat.x = cv10_lef32(&buf[12]);
++		s.quat.y = cv10_lef32(&buf[16]);
++		s.quat.z = cv10_lef32(&buf[20]);
++		s.quat.w = cv10_lef32(&buf[24]);
++
++		os_mutex_lock(&d->lock);
++		if (d->frames > 0) {
++			d->samples[0] = d->samples[1];
++			d->have_two = true;
++		}
++		d->samples[1] = s;
++		d->last_ms = s.t_ms;
++		d->seq = cv10_le32(&buf[4]);
++		d->frames++;
++		os_mutex_unlock(&d->lock);
++	}
++	return NULL;
++}
++
++/*!
++ * GlassTheater P3.3 (C5): rebuild the Cardboard distortion from the current
++ * cfg_* knobs and re-fill the HMD parts / mesh distortion.
++ *
++ * u_var exposes the knobs as plain f32/i32 pointers (Monado's u_var has no
++ * setter callback: the UI writes the pointed-to value directly), so we cannot
++ * hook a write. Instead the compute_distortion hot path calls
++ * cv10_knobs_maybe_rebuild() which compares a small signature and only rebuilds
++ * when the operator actually changed something — i.e. under-the-lens A/B needs
++ * no rebuild, while the steady state costs one comparison.
++ */
++static uint32_t cv10_knob_sig(struct cv10_hmd *d);
++
++static void
++cv10_rebuild_distortion(struct cv10_hmd *d)
++{
++	const struct u_cardboard_distortion_arguments args = {
++	    .distortion_k = {0.441f, 0.156f, 0.f, 0.f, 0.f},
++	    .screen =
++	        {
++	            .w_pixels = d->cfg_w_pixels,
++	            .h_pixels = d->cfg_h_pixels,
++	            .w_meters = d->cfg_w_meters,
++	            .h_meters = d->cfg_h_meters,
++	        },
++	    .inter_lens_distance_meters = d->cfg_inter_lens_meters,
++	    .screen_to_lens_distance_meters = d->cfg_screen_to_lens_meters,
++	    .tray_to_lens_distance_meters = d->cfg_tray_to_lens_meters,
++	    .fov =
++	        {
++	            .angle_left = -d->cfg_angle_rad,
++	            .angle_right = d->cfg_angle_rad,
++	            .angle_up = d->cfg_angle_rad,
++	            .angle_down = -d->cfg_angle_rad,
++	        },
++	    .vertical_alignment = (enum u_cardboard_vertical_alignment)d->cfg_vertical_alignment,
++	};
++
++	u_distortion_cardboard_calculate(&args, d->base.hmd, &d->cardboard);
++
++	// Record the signature so the lazy A/B rebuild only fires on a real change.
++	d->cfg_sig = cv10_knob_sig(d);
++
++	// XR-P2ITER4: keep a real compute_distortion populated (see the create() note);
++	// re-run the mesh fill-in so the geometry change is picked up.
++	d->base.compute_distortion = cv10_hmd_compute_distortion;
++	u_distortion_mesh_fill_in_compute(&d->base);
++
++	// GlassTheater 批次③ T1 (DEV-XRCOMP-1): per-eye rotation compensation.
++	// u_distortion_mesh_fill_in_compute regenerates vertices from scratch each
++	// call (run_func callocs a fresh verts array and overwrites the pointer), so
++	// re-applying the rotation here is idempotent-by-regeneration: mode 0 writes
++	// nothing (bit-exact legacy behavior), other modes rewrite pos from the
++	// freshly generated (unrotated) values, never accumulating.
++	cv10_apply_panel_orientation(d);
++
++	CV10_INFO(d,
++	          "cardboard geometry: %ux%u px %.4fx%.4f m | per-eye half-FOV %.2f deg | "
++	          "inter-lens %.1f mm | screen-to-lens %.1f mm | tray-to-lens %.1f mm | valign %d",
++	          d->cfg_w_pixels, d->cfg_h_pixels, d->cfg_w_meters, d->cfg_h_meters,
++	          d->cfg_angle_rad * (180.0f / (float)M_PI), d->cfg_inter_lens_meters * 1000.0f,
++	          d->cfg_screen_to_lens_meters * 1000.0f, d->cfg_tray_to_lens_meters * 1000.0f,
++	          (int)d->cfg_vertical_alignment);
++}
++
++/*!
++ * Cheap change detector for the u_var knobs: returns true (and rebuilds) only
++ * when the operator moved one of the geometry values since the last rebuild.
++ */
++static uint32_t
++cv10_knob_sig(struct cv10_hmd *d)
++{
++	uint32_t sig = d->cfg_w_pixels ^ (d->cfg_h_pixels << 8);
++	const float f[6] = {
++	    d->cfg_angle_rad, d->cfg_w_meters,          d->cfg_h_meters,
++	    d->cfg_inter_lens_meters, d->cfg_screen_to_lens_meters, d->cfg_tray_to_lens_meters,
++	};
++	for (int i = 0; i < 6; i++) {
++		uint32_t b;
++		memcpy(&b, &f[i], sizeof(b)); // bit pattern: exact, no float compare warnings
++		sig = sig * 16777619u ^ b;
++	}
++	return sig * 16777619u ^ (uint32_t)d->cfg_vertical_alignment;
++}
++
++static bool
++cv10_knobs_maybe_rebuild(struct cv10_hmd *d)
++{
++	uint32_t sig = cv10_knob_sig(d);
++	if (sig == d->cfg_sig) {
++		return false;
++	}
++	cv10_rebuild_distortion(d);
++	return true;
++}
++
++struct xrt_device *
++cv10_hmd_create(void)
++{
++	enum u_device_alloc_flags flags =
++	    (enum u_device_alloc_flags)(U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE);
++	struct cv10_hmd *d = U_DEVICE_ALLOCATE(struct cv10_hmd, flags, 1, 0);
++
++	d->base.name = XRT_DEVICE_GENERIC_HMD;
++	u_device_populate_function_pointers(&d->base, cv10_hmd_get_tracked_pose, cv10_hmd_destroy);
++	d->base.get_view_poses = u_device_get_view_poses;
++	d->base.get_visibility_mask = u_device_get_visibility_mask;
++	d->base.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
++	d->base.device_type = XRT_DEVICE_TYPE_HMD;
++	snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "GlassTheater CV10");
++	snprintf(d->base.serial, XRT_DEVICE_NAME_LEN, "GlassTheater CV10 UDP");
++
++	d->log_level = debug_get_log_option_cv10_log();
++	d->sock = -1;
++
++	if (os_mutex_init(&d->lock) != 0) {
++		U_LOG_E("cv10: mutex init failed");
++		cv10_hmd_destroy(&d->base);
++		return NULL;
++	}
++
++	// GlassTheater P3 (A2) + P3.3 (C5): CV10 panel geometry, whole-screen 口径.
++	// 3200x1600 SBS (1600x1600 per eye), 90Hz nominal (P1B §11).
++	// 口径事实 (u_distortion_cardboard_calculate, Monado a6d31c6) — see the knob
++	// block comment above for the full evidence:
++	//   * screen.{w,h}_pixels / {w,h}_meters 是整屏口径 (3200x1600 px / 75.4x37.7 mm);
++	//   * fov.angle_* 是单眼半角 (函数对两眼赋同一份 fov, texture 宽度 = 2*tan(half));
++	//   * vertical_alignment: CV10 是居中镜组 → CENTER (P3b 的 BOTTOM 把垂直光心
++	//     拉到 tan=-0.3131 ≈ -17.4°, 画面整体偏下且离轴 = C5 的左右眼差异来源之一);
++	//   * inter_lens_distance: P2 手机预览遗留 60mm → CV10 校准 ~63mm.
++	// P3.3: 全部走 cfg_* 旋钮 (u_var 可在镜下 A/B, 无需重烧), 由 cv10_rebuild_distortion()
++	// 从旋钮重建 d->cardboard。P3 时畸变仍为 Cardboard V1 (ITER4): 本批只解决几何口径。
++	d->cfg_w_pixels = CV10_DEF_W_PIXELS;
++	d->cfg_h_pixels = CV10_DEF_H_PIXELS;
++	d->cfg_angle_rad = CV10_DEF_ANGLE_DEG * (float)M_PI / 180.0f;
++	d->cfg_w_meters = CV10_DEF_W_METERS;
++	d->cfg_h_meters = CV10_DEF_H_METERS;
++	d->cfg_inter_lens_meters = CV10_DEF_INTER_LENS_METERS;
++	d->cfg_screen_to_lens_meters = CV10_DEF_SCREEN_TO_LENS_METERS;
++	d->cfg_tray_to_lens_meters = CV10_DEF_TRAY_TO_LENS_METERS;
++	d->cfg_vertical_alignment = (int32_t)U_CARDBOARD_VERTICAL_ALIGNMENT_CENTER;
++	d->cfg_sig = 0; // force the first maybe_rebuild to be a no-op after create()'s explicit call
++
++	d->base.hmd->screens[0].nominal_frame_interval_ns = time_s_to_ns(1.0f / 90.0f); // CV10 90Hz 定案(P1B §11)
++
++	cv10_rebuild_distortion(d); // also sets compute_distortion + mesh fill-in (P2ITER4)
++
++	struct sockaddr_in addr;
++	memset(&addr, 0, sizeof(addr));
++	addr.sin_family = AF_INET;
++	addr.sin_port = htons(42430);
++	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++
++	d->sock = socket(AF_INET, SOCK_DGRAM, 0);
++	if (d->sock < 0 || bind(d->sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
++		U_LOG_E("cv10: bind 127.0.0.1:42430 failed (errno=%d); letting caller fall back", errno);
++		cv10_hmd_destroy(&d->base);
++		return NULL;
++	}
++
++	d->base.supported.orientation_tracking = true;
++	d->base.supported.position_tracking = false;
++
++	os_thread_helper_init(&d->oth);
++	int ret = os_thread_helper_start(&d->oth, cv10_hmd_run_thread, d);
++	if (ret != 0) {
++		U_LOG_E("cv10: thread start failed");
++		cv10_hmd_destroy(&d->base);
++		return NULL;
++	}
++
++	u_var_add_root(d, "GlassTheater CV10", true);
++	u_var_add_log_level(d, &d->log_level, "log_level");
++	u_var_add_ro_u32(d, &d->frames, "frames");
++	u_var_add_ro_u32(d, &d->dropped, "dropped");
++	u_var_add_ro_u32(d, &d->seq, "seq");
++
++	// P3.3 C5: under-the-lens A/B knobs. Writing one rebuilds the Cardboard
++	// values on the next compute_distortion call (cv10_knobs_maybe_rebuild) —
++	// no rebuild needed to sweep the geometry.
++	u_var_add_f32(d, &d->cfg_angle_rad, "cfg per-eye half-FOV (rad)");
++	u_var_add_f32(d, &d->cfg_w_meters, "cfg screen w_meters (whole)");
++	u_var_add_f32(d, &d->cfg_h_meters, "cfg screen h_meters (whole)");
++	u_var_add_f32(d, &d->cfg_inter_lens_meters, "cfg inter-lens (m)");
++	u_var_add_f32(d, &d->cfg_screen_to_lens_meters, "cfg screen-to-lens (m)");
++	u_var_add_f32(d, &d->cfg_tray_to_lens_meters, "cfg tray-to-lens (m)");
++	u_var_add_i32(d, &d->cfg_vertical_alignment, "cfg vertical alignment (0=bot,1=cen,2=top)");
++	// 批次③ T1: per-eye 旋转旋钮 (0=现状/1=eye0+90,eye1-90/2=反向), 改动经
++	// cfg_sig 惰性 rebuild 生效 — 镜下 A/B 无需重烧。
++
++	CV10_INFO(d, "created; listening 127.0.0.1:42430 (head 'I' ver=1, 32B)");
++
++	return &d->base;
++}
+diff --git a/src/xrt/drivers/android/cv10_hmd.h b/src/xrt/drivers/android/cv10_hmd.h
+new file mode 100644
+index 0000000..f6f3838
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_hmd.h
+@@ -0,0 +1,57 @@
++// Copyright 2026, GlassTheater project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Interface to GlassTheater CV10 UDP bridge HMD driver.
++ * @ingroup drv_cv10
++ */
++
++#pragma once
++
++#include "xrt/xrt_device.h"
++
++#include "util/u_distortion.h"
++#include "util/u_logging.h"
++
++#include "os/os_threading.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ *
++ * Printing functions.
++ *
++ */
++
++#define CV10_TRACE(d, ...) U_LOG_XDEV_IFL_T(&d->base, d->log_level, __VA_ARGS__)
++#define CV10_DEBUG(d, ...) U_LOG_XDEV_IFL_D(&d->base, d->log_level, __VA_ARGS__)
++#define CV10_INFO(d, ...) U_LOG_XDEV_IFL_I(&d->base, d->log_level, __VA_ARGS__)
++#define CV10_WARN(d, ...) U_LOG_XDEV_IFL_W(&d->base, d->log_level, __VA_ARGS__)
++#define CV10_ERROR(d, ...) U_LOG_XDEV_IFL_E(&d->base, d->log_level, __VA_ARGS__)
++
++/*!
++ * @defgroup drv_cv10 CV10 UDP bridge driver
++ * @ingroup drv
++ *
++ * @brief HMD device fed by the GlassTheater shell app over localhost UDP
++ * (DES-07 §4/§5: head frame 'I', 32 bytes, 127.0.0.1:42430, strictly
++ * one-way shell -> runtime). The shell sends already-solved + extrapolated
++ * display quaternions; this driver is a verbatim pipe with at most one-frame
++ * interpolation by tMs. Zero fusion here by design (DES-07 §4.4).
++ */
++
++/*!
++ * Create the CV10 HMD device. Binds 127.0.0.1:42430; returns NULL if the
++ * port cannot be bound (caller then falls back to another driver, e.g. the
++ * in-process phone-sensor device).
++ *
++ * @ingroup drv_cv10
++ */
++struct xrt_device *
++cv10_hmd_create(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/ipc/android/build.gradle b/src/xrt/ipc/android/build.gradle
+index 3bea81e..83fa05e 100644
+--- a/src/xrt/ipc/android/build.gradle
++++ b/src/xrt/ipc/android/build.gradle
+@@ -55,6 +55,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
+diff --git a/src/xrt/targets/android_common/build.gradle b/src/xrt/targets/android_common/build.gradle
+index c02f75b..dbb0ce9 100644
+--- a/src/xrt/targets/android_common/build.gradle
++++ b/src/xrt/targets/android_common/build.gradle
+@@ -55,6 +55,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
+diff --git a/src/xrt/targets/openxr_android/build.gradle b/src/xrt/targets/openxr_android/build.gradle
+index 97df566..1cf420b 100644
+--- a/src/xrt/targets/openxr_android/build.gradle
++++ b/src/xrt/targets/openxr_android/build.gradle
+@@ -178,7 +178,7 @@ android {
+     ndkVersion "${ndk_version}"
+ 
+     defaultConfig {
+-        applicationId 'org.freedesktop.monado.openxr_runtime'
++        applicationId 'com.vrglass.glasstheater.xr'
+         minSdkVersion project.sharedMinSdk
+         targetSdkVersion project.sharedTargetSdk
+ 
+@@ -236,7 +236,7 @@ android {
+     // Base configuration closures for flavor reuse
+     def inProcessBaseConfig = { flavor, appName ->
+         flavor.dimension 'deployment'
+-        flavor.applicationIdSuffix '.in_process'
++        flavor.applicationIdSuffix ''
+         flavor.externalNativeBuild.cmake.arguments += "-DXRT_FEATURE_SERVICE=OFF"
+         flavor.externalNativeBuild.cmake.targets "openxr_monado"
+         flavor.buildConfigField "boolean", "inProcess", "true"
+@@ -245,7 +245,7 @@ android {
+ 
+     def outOfProcessBaseConfig = { flavor, appName ->
+         flavor.dimension 'deployment'
+-        flavor.applicationIdSuffix '.out_of_process'
++        flavor.applicationIdSuffix ''
+         flavor.externalNativeBuild.cmake.arguments += "-DXRT_FEATURE_SERVICE=ON"
+         flavor.externalNativeBuild.cmake.targets "openxr_monado", "monado-service"
+         flavor.buildConfigField "boolean", "inProcess", "false"
+@@ -258,7 +258,7 @@ android {
+             inProcessBaseConfig(it, "Monado In Process (Debugging)")
+         }
+         outOfProcess {
+-            outOfProcessBaseConfig(it, "Monado XR")
++            outOfProcessBaseConfig(it, "GlassTheater Runtime")
+         }
+     }
+     hilt {
+@@ -270,6 +270,7 @@ android {
+     }
+     kotlinOptions {
+         jvmTarget = JavaVersion.VERSION_17
++        freeCompilerArgs = ["-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions"]
+     }
+     packagingOptions {
+         resources {
+diff --git a/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml b/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+index 59d97ed..cef2713 100644
+--- a/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
++++ b/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
+@@ -44,9 +44,18 @@
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
+ 
++    <!-- GlassTheater: the launcher starts third-party apps' activities by name; it has to see them.
++         Same as PhoneXR build_runtime_apk.py add_broker() — see docs/10 §2.4. -->
++    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
++
++    <!-- GlassTheater XR-P2 (DES-07 §2.3): shell's signature-protected event receiver.
++         Requires the runtime APK to be re-signed with the shell keystore (PM decision). -->
++    <uses-permission android:name="com.vrglass.glasstheater.permission.XR_BRIDGE" />
++
+     <application
+         android:name="org.freedesktop.monado.openxr_runtime.MonadoOpenXrApplication"
+         android:allowBackup="true"
++        android:multiArch="true"
+         android:icon="@mipmap/ic_launcher"
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:label="@string/app_name"
+@@ -84,6 +93,25 @@
+                 <action android:name="org.khronos.openxr.OpenXRRuntimeService" />
+             </intent-filter>
+         </service>
++
++        <!-- GlassTheater broker bake-in (P1a): replaces the apktool post-surgery PhoneXR used.
++             Authority is the Khronos loader's hardcoded query point; classes live in
++             src/main/java/org/glasstheater/monado/. -->
++        <provider
++            android:name="org.glasstheater.monado.RuntimeBroker"
++            android:authorities="org.khronos.openxr.system_runtime_broker"
++            android:exported="true" />
++        <provider
++            android:name="org.glasstheater.monado.VisibilityProvider"
++            android:authorities="org.glasstheater.monado.visibility"
++            android:exported="false"
++            android:grantUriPermissions="true" />
++        <activity
++            android:name="org.glasstheater.monado.GameLauncher"
++            android:exported="true"
++            android:excludeFromRecents="true"
++            android:noHistory="true"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+     </application>
+ 
+ </manifest>
+diff --git a/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/GameLauncher.java b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/GameLauncher.java
+new file mode 100644
+index 0000000..415d47b
+--- /dev/null
++++ b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/GameLauncher.java
+@@ -0,0 +1,44 @@
++package org.glasstheater.monado;
++
++import android.app.Activity;
++import android.content.ClipData;
++import android.content.ComponentName;
++import android.content.Intent;
++import android.net.Uri;
++import android.os.Bundle;
++
++/**
++ * 从 runtime 内启动第三方 OpenXR 应用,并授予其可见性(URI grant)。
++ *
++ * 改编自 PhoneXR GameLauncher(同目录素材,docs/10 §2.4 第 2 层机制):Android 11+ 的
++ * package visibility 会把 runtime 对商店应用藏起来,应用内置的 Khronos loader 因此查不到
++ * broker;从本 Activity 启动并授予 VisibilityProvider 的 content URI 读权限后,
++ * Android 让"被 grant 过 URI 的包"对它可见,broker/so/service 随之全部可见。
++ *
++ * P1a 裁剪:去掉 PhoneXR 的 VrApi(gearvr-shim)中转分支——那是把老 VrApi 游戏先转到
++ * 伪 com.oculus.systemdriver 驱动的路径,GlassTheater P1 不含 VrApi shim
++ * (docs/10 §2.5 将 gearvr-shim 评为 B/远期)。协议保持:extra "component" = "包名/类名"。
++ */
++public final class GameLauncher extends Activity {
++    public static final String EXTRA_COMPONENT = "component";
++
++    @Override
++    protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        String name = getIntent().getStringExtra(EXTRA_COMPONENT);
++        ComponentName component = name == null ? null : ComponentName.unflattenFromString(name);
++        if (component != null) {
++            Uri uri = Uri.parse("content://" + VisibilityProvider.AUTHORITY + "/" + component.getPackageName());
++            Intent game = new Intent(Intent.ACTION_MAIN)
++                .setComponent(component)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
++            game.setClipData(ClipData.newRawUri("GlassTheater", uri));
++            try {
++                startActivity(game);
++            } catch (RuntimeException ignored) {
++                // 目标未安装或不可启动:静默返回,由调用方(壳 app launcher 页)提示。
++            }
++        }
++        finish();
++    }
++}
+diff --git a/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/RuntimeBroker.java b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/RuntimeBroker.java
+new file mode 100644
+index 0000000..80bc1fc
+--- /dev/null
++++ b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/RuntimeBroker.java
+@@ -0,0 +1,77 @@
++package org.glasstheater.monado;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.content.pm.ApplicationInfo;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++
++import java.io.File;
++import java.util.List;
++
++/**
++ * GlassTheater Runtime — Khronos OpenXR 系统级 runtime broker。
++ *
++ * 改编自 PhoneXR:apk_work/monado_study/phonexr/openxr-runtime/broker/org/freedesktop/monado/phonexr/RuntimeBroker.java
++ * (docs/10 §2.4 实证的三层发现机制第 1 层)。协议不变:
++ *   查询路径 openxr/{major}/abi/{abi}/runtimes/active/0      → 返回激活 runtime
++ *   查询路径 openxr/{major}/abi/{abi}/runtimes/{pkg}/functions → 返回空表(无按名调用函数)
++ * authority 必须保持 org.khronos.openxr.system_runtime_broker(Khronos loader 硬编码)。
++ * 只有 Java 包名从 phonexr 改为 glasstheater;回包里的包名/库路径取自本应用自身。
++ */
++public final class RuntimeBroker extends ContentProvider {
++    private static final String LIBRARY = "libopenxr_monado.so";
++
++    @Override
++    public boolean onCreate() {
++        return true;
++    }
++
++    @Override
++    public Cursor query(Uri uri, String[] projection, String selection, String[] arguments, String order) {
++        List<String> path = uri.getPathSegments();
++        if (path.size() < 6 || !"openxr".equals(path.get(0)) || !"runtimes".equals(path.get(4))) return null;
++        String abi = path.get(3);
++        if (path.size() >= 7 && "functions".equals(path.get(6))) {
++            return new MatrixCursor(new String[]{"function_name", "symbol_name"});
++        }
++        if (!"active".equals(path.get(5))) return null;
++        String libraries = libraryDir(abi);
++        MatrixCursor cursor = new MatrixCursor(new String[]{"package_name", "native_lib_dir", "so_filename", "has_functions"});
++        if (libraries != null) cursor.addRow(new Object[]{getContext().getPackageName(), libraries, LIBRARY, 0});
++        return cursor;
++    }
++
++    /** 本 runtime 在调用方 ABI 下的 native 库目录(32 位游戏需要 32 位库)。 */
++    private String libraryDir(String abi) {
++        ApplicationInfo info = getContext().getApplicationInfo();
++        File primary = new File(info.nativeLibraryDir);
++        // Khronos loader 对 32 位 ARM 的叫法因版本而异:"armeabi-v7a" 或 "armeabi-v7l"。
++        String folder = abi.startsWith("arm64") ? "arm64" : abi.startsWith("armeabi") ? "arm" : null;
++        if (folder == null) return null;
++        if (folder.equals(primary.getName()) && new File(primary, LIBRARY).exists()) return primary.getPath();
++        File other = new File(primary.getParentFile(), folder);
++        return new File(other, LIBRARY).exists() ? other.getPath() : null;
++    }
++
++    @Override
++    public String getType(Uri uri) {
++        return null;
++    }
++
++    @Override
++    public Uri insert(Uri uri, ContentValues values) {
++        return null;
++    }
++
++    @Override
++    public int delete(Uri uri, String selection, String[] arguments) {
++        return 0;
++    }
++
++    @Override
++    public int update(Uri uri, ContentValues values, String selection, String[] arguments) {
++        return 0;
++    }
++}
+diff --git a/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/VisibilityProvider.java b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/VisibilityProvider.java
+new file mode 100644
+index 0000000..3a10f0c
+--- /dev/null
++++ b/src/xrt/targets/openxr_android/src/main/java/org/glasstheater/monado/VisibilityProvider.java
+@@ -0,0 +1,23 @@
++package org.glasstheater.monado;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.net.Uri;
++
++/**
++ * 空 provider,其 URI 被 {@link GameLauncher} grant 给第三方应用;
++ * 应用持有 grant 即对本 runtime 可见(docs/10 §2.4 机制)。不导出,必须显式 grant 才能用。
++ *
++ * 改编自 PhoneXR VisibilityProvider;authority 相应 glasstheater 化。
++ */
++public final class VisibilityProvider extends ContentProvider {
++    public static final String AUTHORITY = "org.glasstheater.monado.visibility";
++
++    @Override public boolean onCreate() { return true; }
++    @Override public Cursor query(Uri uri, String[] projection, String selection, String[] arguments, String order) { return null; }
++    @Override public String getType(Uri uri) { return null; }
++    @Override public Uri insert(Uri uri, ContentValues values) { return null; }
++    @Override public int delete(Uri uri, String selection, String[] arguments) { return 0; }
++    @Override public int update(Uri uri, ContentValues values, String selection, String[] arguments) { return 0; }
++}

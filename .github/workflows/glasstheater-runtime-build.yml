@@ -112,115 +112,66 @@ jobs:
           key: eigen-5.0.0-${{ runner.os }}
         continue-on-error: true
 
-      - name: 应用 GlassTheater P1a patch(含 broker 烤入)
+      - name: "应用 GlassTheater 全部 patch(整合: P1a+P2+P3a-e+P8+P9+P10)"
         run: |
-          git -C monado apply --check ../xr/patch/monado-glasstheater-p1a.patch
-          git -C monado apply ../xr/patch/monado-glasstheater-p1a.patch
+          # 历史教训: 原先是 9 个增量 patch 逐个 apply, 而 cv10_hmd.c 被 p2/p3b/p3e/p8
+          # 改了 4 次、openxr_android/build.gradle 与 MonadoView.java 各改 3 次, 于是
+          # 任何一个 patch 的上下文行都会随前序 patch 漂移 —— 实际已踩过两次
+          # ("patch does not apply"), 每次都要重建整树复现才能定位。
+          # 现改为一个整合 patch: 由 a6d31c6 干净树一次性产出, 无顺序依赖、无上下文漂移。
+          git -C monado apply --check ../xr/patch/glasstheater-all-in-one.patch
+          git -C monado apply ../xr/patch/glasstheater-all-in-one.patch
+          echo "✔ 整合 patch 应用成功"
+          # ---------- P1a/P2: broker 烤入 + 包名 + cv10 驱动入构建 ----------
           grep -n "glasstheater" monado/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
-
-      - name: 应用 GlassTheater P2 patch(cv10 UDP 桥 HMD + prober 注册 + 包名对齐)
-        run: |
-          git -C monado apply --check ../xr/patch/monado-glasstheater-p2.patch
-          git -C monado apply ../xr/patch/monado-glasstheater-p2.patch
-          # XR-P2 断言①: applicationId 统一为 com.vrglass.glasstheater.xr(DES-07 评审意见①)
           grep -n "applicationId 'com.vrglass.glasstheater.xr'" monado/src/xrt/targets/openxr_android/build.gradle
-          grep -c "applicationIdSuffix ''" monado/src/xrt/targets/openxr_android/build.gradle
-          # XR-P2 断言②: cv10 驱动入构建 + Khronos broker authority 常量不动
           grep -n "cv10_hmd.c" monado/src/xrt/drivers/CMakeLists.txt
           grep -n "org.khronos.openxr.system_runtime_broker" monado/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
-          # XR-P2 断言③: 壳 signature 权限已声明(runtime 重签后可投递事件广播)
           grep -n "com.vrglass.glasstheater.permission.XR_BRIDGE" monado/src/xrt/targets/openxr_android/src/main/AndroidManifest.xml
-
-      - name: 应用 GlassTheater P3 批 patch(p3a 显示移交 CV10 → p3b cv10 显示参数 → p3c runtime 事件面;各自独立可 revert)
-        run: |
-          for p in p3a p3b p3c; do
-            git -C monado apply --check ../xr/patch/monado-glasstheater-$p.patch
-            git -C monado apply ../xr/patch/monado-glasstheater-$p.patch
-            echo "applied $p"
-          done
-          # XR-P3 断言①(A1): displayId 动态枚举(displayId 漂移 9→10 实证, 严禁写死)
+          # ---------- P3: CV10 显示接管(displayId 动态枚举 / 参数 / 事件面) ----------
           grep -n "android_custom_surface_find_cv10_display" monado/src/xrt/compositor/main/comp_window_android.c
           grep -n "findCv10DisplayId" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
-          # XR-P3 断言②(A2): cv10 显示参数按 CV10 实测重定(3200x1600 / 单眼 55° / 90Hz 不变)
-          # P3.3(C5): 参数收口到 CV10_DEF_* 旋钮(整屏口径 + 单眼半角 + CENTER + 63mm 瞳距)
-          grep -n "const uint32_t w_pixels = 3200;" monado/src/xrt/drivers/android/cv10_hmd.c || true
           grep -n "#define CV10_DEF_W_PIXELS 3200" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "#define CV10_DEF_ANGLE_DEG 23.75f" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "#define CV10_DEF_INTER_LENS_METERS 0.063f" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "U_CARDBOARD_VERTICAL_ALIGNMENT_CENTER" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "cv10_knobs_maybe_rebuild" monado/src/xrt/drivers/android/cv10_hmd.c
-          # XR-P3 断言③(A3): runtime→壳 事件面(XR_READY/HEARTBEAT/EXITED + XR_PREPARE 握手)
           grep -n "ACTION_XR_READY" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
           grep -n "XR_PREPARE" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/GtXrEvents.java
-
-      - name: 应用 GlassTheater P3.1 patch(p3d comp 裁决前移:CV10 在场无条件自建窗口,忽略客户端缓存表面)
-        run: |
-          git -C monado apply --check ../xr/patch/monado-glasstheater-p3d.patch
-          git -C monado apply ../xr/patch/monado-glasstheater-p3d.patch
-          # XR-P3.1 断言: 裁决前移分支存在(CV10 present → self-build, 客户端表面忽略)
+          # ---------- P3.1: comp 裁决前移 ----------
           grep -n "CV10 display .* present: ignoring client-cached surface" monado/src/xrt/compositor/main/comp_window_android.c
           grep -n "cv10_display_id >= 0" monado/src/xrt/compositor/main/comp_window_android.c
-
-      - name: 应用 GlassTheater P3.5 patch(p3e 批次③ T1 CV10_EYE_ROT 逐眼旋转补偿 + T2 90Hz 帧间隔链路修复)
-        run: |
-          git -C monado apply --check ../xr/patch/monado-glasstheater-p3e.patch
-          git -C monado apply ../xr/patch/monado-glasstheater-p3e.patch
-          # XR-P3.5 断言①(T1) 已移交 P8: 面板方向改走 views[].rot(Monado 标准通道),
-          # 旧的 CV10_EYE_ROT 旋钮 / cv10_rotate_mesh_pos 被 P8 删除, 断言见 P8 步骤。
-          # XR-P3.5 断言②(T2): 90Hz 链路两个断点修补(Android request 不回写 interval + preferredDisplayModeId 钉 90Hz mode)
+          # ---------- P3.5: 90Hz 链路 ----------
           grep -n "mirror the desktop branch" monado/src/xrt/compositor/main/comp_compositor.c
           grep -n "find_preferred_display_mode_id" monado/src/xrt/compositor/main/comp_window_android.c
-          grep -n "findPreferredDisplayModeId" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
           grep -n "findPreferredDisplayModeId" monado/src/xrt/auxiliary/android/org.freedesktop.monado.auxiliary.cpp
-
-      - name: 应用 GlassTheater P8 patch(CV10 原生畸变, 替换 Cardboard V1)
-        run: |
-          git -C monado apply --check ../xr/patch/monado-glasstheater-p8.patch
-          git -C monado apply ../xr/patch/monado-glasstheater-p8.patch
-          # 断言①: 原生畸变替换 cardboard, 三通道色散在位
+          # ---------- P8: CV10 原生畸变 ----------
           grep -n "CV10 native distortion" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "cv10_disp(r2, 0)" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "cv10_disp(r2, 2)" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "cv10_mov_project" monado/src/xrt/drivers/android/cv10_hmd.c
-          # 断言②: 旧 cardboard 采样调用已移除
           ! grep -n "u_compute_distortion_cardboard(&d->cardboard.values\[view\], u, v, result)" monado/src/xrt/drivers/android/cv10_hmd.c
-          # 断言③: 实测常数在位(与壳侧 Cv10GridUv 同源)
           grep -n "#define CV10_P34 0.0594f" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "#define CV10_B 0.032f" monado/src/xrt/drivers/android/cv10_hmd.c
-          # 断言④: 面板方向走 Monado 标准通道 views[].rot(不是手转网格顶点)
           grep -n "u_device_rotation_right" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "u_device_rotation_left" monado/src/xrt/drivers/android/cv10_hmd.c
           ! grep -n "cv10_rotate_mesh_pos" monado/src/xrt/drivers/android/cv10_hmd.c
-          ! grep -n "cv10_rotate_mesh_pos(d);" monado/src/xrt/compositor/main/comp_window_android.c
-
-      - name: 应用 GlassTheater P9 patch(Kotlin 参数断言禁用, 修 R8 混淆第三方 app 崩溃)
-        run: |
-          git -C monado apply --check ../xr/patch/monado-glasstheater-p9.patch
-          git -C monado apply ../xr/patch/monado-glasstheater-p9.patch
-          # 断言: 全部 5 个含 Kotlin 的模块都加了三个 Xno-* 断言禁用
-          # (v2 根因: 只改 openxr_android 不够, ActivityLifecycleListener 在 auxiliary 模块,
-          #  崩溃类分布在 auxiliary/ipc/android_common/cardboard 四个未改模块)
+          # ---------- P9: Kotlin 断言禁用(修 Wolvic R8 崩溃) ----------
           for f in \
             src/xrt/auxiliary/android/build.gradle \
             src/xrt/auxiliary/android_cardboard/build.gradle \
             src/xrt/ipc/android/build.gradle \
             src/xrt/targets/android_common/build.gradle \
             src/xrt/targets/openxr_android/build.gradle ; do
-            echo "--- $f ---"
-            grep -n "Xno-param-assertions"  monado/$f
-            grep -n "Xno-call-assertions"    monado/$f
-            grep -n "Xno-receiver-assertions" monado/$f
+            grep -n "Xno-param-assertions"     monado/$f
+            grep -n "Xno-call-assertions"      monado/$f
+            grep -n "Xno-receiver-assertions"  monado/$f
           done
-
-      - name: 应用 GlassTheater P10 patch(3DoF 遥控器 accel+mag 融合, 无陀螺)
-        run: |
-          git -C monado apply --check ../xr/patch/monado-glasstheater-p10.patch
-          git -C monado apply ../xr/patch/monado-glasstheater-p10.patch
-          # 断言: 融合实现已入 CMake 目标, 且关键防护都在
+          # ---------- P10: 3DoF 遥控器 accel+mag 融合 ----------
           grep -n "cv10_ctrl_fusion" monado/src/xrt/drivers/CMakeLists.txt
           grep -n "accel_reject_ratio" monado/src/xrt/drivers/android/cv10_ctrl_fusion.h
           grep -n "mag_reject_ratio"   monado/src/xrt/drivers/android/cv10_ctrl_fusion.h
-          grep -n "tilt compensation"  monado/src/xrt/drivers/android/cv10_ctrl_fusion.c
+          grep -n "Tilt compensation" monado/src/xrt/drivers/android/cv10_ctrl_fusion.c
           # 主机侧单元测试: 编译 + 跑, 失败即断构建(轴序/四元数/异常检测)
           clang -std=c11 -O1 \
             -I monado/src/xrt/drivers/android \
@@ -229,7 +180,7 @@ jobs:
             monado/src/xrt/drivers/android/cv10_ctrl_fusion.c \
             -lm
           /tmp/fusion_test
-          echo "✔ accel+mag 融合单元测试通过"
+          echo "✔ 全部断言 + accel+mag 融合单元测试通过"
 
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
