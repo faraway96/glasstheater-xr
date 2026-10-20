@@ -44,10 +44,10 @@ index 12e6b70..c645598 100644
  	struct android_device *dd = android_device_create();
 diff --git a/src/xrt/drivers/android/cv10_ctrl.c b/src/xrt/drivers/android/cv10_ctrl.c
 new file mode 100644
-index 0000000..811929b
+index 0000000..c1f8b83
 --- /dev/null
 +++ b/src/xrt/drivers/android/cv10_ctrl.c
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,451 @@
 +// Copyright 2026, GlassTheater Project.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
@@ -421,7 +421,12 @@ index 0000000..811929b
 +	struct cv10_ctrl *d = U_DEVICE_ALLOCATE(struct cv10_ctrl, flags, 4, 0);
 +
 +	d->base.name = XRT_DEVICE_GENERIC_CONTROLLER;
-+	d->base.device_type = XRT_DEVICE_TYPE_GENERIC_CONTROLLER;
++	// xrt_defines.h has no XRT_DEVICE_TYPE_GENERIC_CONTROLLER: the controller role
++	// enum only distinguishes hands, and the generic_controller interaction
++	// profile is selected by xrt_device::name (see oxr_bindings.py, which emits
++	// `.name = <monado_device_enum>`), not by this field. RIGHT_HAND is the
++	// accurate description of a single handheld remote.
++	d->base.device_type = XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
 +	snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "GlassTheater CV10 Remote");
 +	snprintf(d->base.serial, XRT_DEVICE_NAME_LEN, "GlassTheater CV10 Remote UDP");
 +
