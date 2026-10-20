@@ -79,6 +79,7 @@ typedef struct Engine {
 	GLuint line_vbo;   /* XR-P2FIX10: 判定标尺线框顶点(GL_LINES) */
 	GLint line_count;  /* XR-P2FIX10: 线框顶点总数 */
 	bool logged_fov;   /* XR-P2FIX10: FOV/IPD 只打一次 */
+	bool logged_mvp;   /* XR-P2FIX13: MVP 数值只打一次(NaN/Inf 自检, 见 mat4_fov_projection 注) */
 	float angle;
 } Engine;
 
@@ -109,13 +110,23 @@ mat4_mul(mat4 out, const mat4 a, const mat4 b)
 	memcpy(out, r, sizeof(mat4));
 }
 
-/* XrFovf(角度制 tan 表示)→ OpenGL 列主序投影矩阵 */
+/* XrFovf(弧度, 有符号: angleLeft<0<angleRight, angleDown<0<angleUp)
+ * → OpenGL 列主序投影矩阵。
+ *
+ * XR-P2FIX13(几何全灭根因): 原实现对 angleLeft/angleDown 又取了一次负
+ * (l=-tan(angleLeft), b=-tan(angleDown))。CV10 的 FOV 是对称的
+ * (实测 L=-0.4145 R=+0.4145 U=+0.4145 D=-0.4145), 取反后 l=+0.44=b',
+ * 于是 r-l=0、t-b=0 → m[0]=2/0=Inf、m[8]=0/0=NaN、m[5]=Inf、m[9]=NaN ——
+ * 整条 MVP 全是 NaN, 所有顶点被裁掉, 画面只剩清屏底色(0.05,0.05,0.10 的
+ * 深蓝), 立方体/标尺全部不可见。同机 Khronos hello_xr 渲染正常, 排除
+ * runtime; 本函数是唯一嫌疑。OpenXR 规定 angleLeft/angleDown 本身就是
+ * 负值, 直接 tan() 即可, 绝不能再取反。 */
 static void
 mat4_fov_projection(const XrFovf *fov, float near_z, float far_z, mat4 m)
 {
 	const float t = tanf(fov->angleUp);
-	const float b = -tanf(fov->angleDown);
-	const float l = -tanf(fov->angleLeft);
+	const float b = tanf(fov->angleDown);
+	const float l = tanf(fov->angleLeft);
 	const float r = tanf(fov->angleRight);
 	mat4_identity(m);
 	m[0] = 2.0f / (r - l);
@@ -540,6 +551,14 @@ render_view(Engine *e, uint32_t eye, const XrCompositionLayerProjectionView *lay
 	model[14] = -2.0f;
 	mat4_mul(vp, proj, view);
 	mat4_mul(mvp, vp, model);
+
+	/* XR-P2FIX13 伴随自检: MVP 一旦含 NaN/Inf, 所有几何会被静默裁掉
+	 * (症状恰好是"只剩清屏色"), 只打一次, 回归时一眼定位。 */
+	if (!e->logged_mvp) {
+		e->logged_mvp = true;
+		LOGI("mvp eye0: [0]=%.3f [5]=%.3f [8]=%.3f [9]=%.3f [12]=%.3f [14]=%.3f",
+		     mvp[0], mvp[5], mvp[8], mvp[9], mvp[12], mvp[14]);
+	}
 
 	glUseProgram(e->program);
 	glUniformMatrix4fv(e->u_mvp, 1, GL_FALSE, mvp);
