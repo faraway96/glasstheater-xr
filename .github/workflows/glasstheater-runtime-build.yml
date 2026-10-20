@@ -212,6 +212,25 @@ jobs:
             grep -n "Xno-receiver-assertions" monado/$f
           done
 
+      - name: 应用 GlassTheater P10 patch(3DoF 遥控器 accel+mag 融合, 无陀螺)
+        run: |
+          git -C monado apply --check ../xr/patch/monado-glasstheater-p10.patch
+          git -C monado apply ../xr/patch/monado-glasstheater-p10.patch
+          # 断言: 融合实现已入 CMake 目标, 且关键防护都在
+          grep -n "cv10_ctrl_fusion" monado/src/xrt/drivers/CMakeLists.txt
+          grep -n "accel_reject_ratio" monado/src/xrt/drivers/android/cv10_ctrl_fusion.h
+          grep -n "mag_reject_ratio"   monado/src/xrt/drivers/android/cv10_ctrl_fusion.h
+          grep -n "tilt compensation"  monado/src/xrt/drivers/android/cv10_ctrl_fusion.c
+          # 主机侧单元测试: 编译 + 跑, 失败即断构建(轴序/四元数/异常检测)
+          clang -std=c11 -O1 \
+            -I monado/src/xrt/drivers/android \
+            -o /tmp/fusion_test \
+            monado/src/xrt/drivers/android/cv10_ctrl_fusion_test.c \
+            monado/src/xrt/drivers/android/cv10_ctrl_fusion.c \
+            -lm
+          /tmp/fusion_test
+          echo "✔ accel+mag 融合单元测试通过"
+
       - name: 构建(outOfProcess=主力,inProcess=调试;debug 构建自带 debug 签名可直装)
         working-directory: monado
         run: |

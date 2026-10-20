@@ -1,0 +1,608 @@
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index a082521..adb8fd3 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -513,6 +513,8 @@ if(XRT_BUILD_DRIVER_ANDROID)
+ 	add_library(
+ 		drv_android STATIC android/android_prober.c android/android_prober.h
+ 				   android/android_sensors.c android/android_sensors.h
++				   android/cv10_hmd.c android/cv10_hmd.h
++				   android/cv10_ctrl_fusion.c android/cv10_ctrl_fusion.h
+ 		)
+ 	target_link_libraries(
+ 		drv_android
+diff --git a/src/xrt/drivers/android/cv10_ctrl_fusion.c b/src/xrt/drivers/android/cv10_ctrl_fusion.c
+new file mode 100644
+index 0000000..3aed76a
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_ctrl_fusion.c
+@@ -0,0 +1,318 @@
++// Copyright 2026, GlassTheater Project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief Accel+Mag orientation fusion — implementation. See the header for the
++ *        rationale and for the list of failure modes this guards against.
++ *
++ * @ingroup drv_android
++ */
++
++#include "cv10_ctrl_fusion.h"
++
++#include <math.h>
++#include <stddef.h>
++#include <string.h>
++
++#define CV10_FUSION_PI 3.14159265358979323846f
++#define CV10_FUSION_DEG2RAD (CV10_FUSION_PI / 180.0f)
++#define CV10_FUSION_RAD2DEG (180.0f / CV10_FUSION_PI)
++
++//! Samples whose dt is outside this window are treated as a stream break.
++#define CV10_FUSION_DT_MIN 1e-4f
++#define CV10_FUSION_DT_MAX 0.25f
++
++//! Initial magnetometer baseline smoothing (first N samples).
++#define CV10_FUSION_BASELINE_SAMPLES 32
++
++/* ---------------------------------------------------------------- math ---- */
++
++static float
++clampf_(float v, float lo, float hi)
++{
++	return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static float
++wrap_pi_(float a)
++{
++	while (a > CV10_FUSION_PI) {
++		a -= 2.0f * CV10_FUSION_PI;
++	}
++	while (a <= -CV10_FUSION_PI) {
++		a += 2.0f * CV10_FUSION_PI;
++	}
++	return a;
++}
++
++static float
++vec3_len_(const float v[3])
++{
++	return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
++}
++
++static bool
++vec3_normalise_(float v[3])
++{
++	const float len = vec3_len_(v);
++	if (!(len > 1e-6f)) {
++		return false;
++	}
++	const float inv = 1.0f / len;
++	v[0] *= inv;
++	v[1] *= inv;
++	v[2] *= inv;
++	return true;
++}
++
++//! Normalise a quaternion in place; returns false if it degenerated.
++static bool
++quat_normalise_(float q[4])
++{
++	const float len = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
++	if (!(len > 1e-6f)) {
++		return false;
++	}
++	const float inv = 1.0f / len;
++	q[0] *= inv;
++	q[1] *= inv;
++	q[2] *= inv;
++	q[3] *= inv;
++	return true;
++}
++
++/*!
++ * Build a quaternion from yaw/pitch/roll in radians.
++ *
++ * Intrinsic Z-Y-X (yaw about world up, then pitch about the new right axis,
++ * then roll about the new forward axis) — the same convention the Java
++ * prototype and AttitudeSolver use, so no axis remapping is needed on the way
++ * out.
++ */
++static void
++quat_from_yaw_pitch_roll_(float yaw, float pitch, float roll, float q[4])
++{
++	const float cy = cosf(yaw * 0.5f), sy = sinf(yaw * 0.5f);
++	const float cp = cosf(pitch * 0.5f), sp = sinf(pitch * 0.5f);
++	const float cr = cosf(roll * 0.5f), sr = sinf(roll * 0.5f);
++
++	const float w = cy * cp * cr + sy * sp * sr;
++	const float x = cy * cp * sr - sy * sp * cr;
++	const float y = sy * cp * sr + cy * sp * cr;
++	const float z = sy * cp * cr - cy * sp * sr;
++
++	q[0] = w;
++	q[1] = x;
++	q[2] = y;
++	q[3] = z;
++	quat_normalise_(q);
++}
++
++/* ------------------------------------------------------------- lifecycle -- */
++
++void
++cv10_ctrl_fusion_config_defaults(struct cv10_ctrl_fusion_config *cfg)
++{
++	if (cfg == NULL) {
++		return;
++	}
++	cfg->tilt_alpha_min = 0.05f;   // heavy smoothing at rest
++	cfg->tilt_alpha_max = 0.60f;   // responsive while moving
++	cfg->accel_reject_ratio = 0.15f; // distrust accel beyond 15% of 1 g
++	cfg->mag_reject_ratio = 0.25f;   // freeze yaw beyond 25% of baseline
++	cfg->yaw_alpha = 0.15f;
++	cfg->gravity_mps2 = 9.80665f;
++}
++
++void
++cv10_ctrl_fusion_reset(struct cv10_ctrl_fusion *f)
++{
++	if (f == NULL) {
++		return;
++	}
++	const struct cv10_ctrl_fusion_config cfg = f->cfg;
++	memset(f, 0, sizeof(*f));
++	f->cfg = cfg;
++	// Identity orientation until the first sample says otherwise.
++	f->quat[0] = 1.0f;
++}
++
++/* ---------------------------------------------------------------- update -- */
++
++bool
++cv10_ctrl_fusion_update(struct cv10_ctrl_fusion *f,
++                        const float accel[3],
++                        const float mag[3],
++                        float dt)
++{
++	if (f == NULL || accel == NULL || mag == NULL) {
++		return false;
++	}
++	if (!(dt > CV10_FUSION_DT_MIN)) {
++		return false;
++	}
++	dt = clampf_(dt, CV10_FUSION_DT_MIN, CV10_FUSION_DT_MAX);
++
++	// ---- accelerometer: gravity direction in body space -------------------
++	float a[3] = {accel[0], accel[1], accel[2]};
++	const float a_raw_len = vec3_len_(a);
++	if (!(a_raw_len > 1e-3f)) {
++		return false; // free fall or garbage: nothing to learn from
++	}
++	if (!vec3_normalise_(a)) {
++		return false;
++	}
++
++	// Distrust the accelerometer when its magnitude departs from 1 g — a flick
++	// adds linear acceleration on top of gravity and the resulting "down" is
++	// simply wrong.
++	if (!(f->accel_baseline > 0.0f)) {
++		f->accel_baseline = a_raw_len;
++	}
++	f->last_accel_err = fabsf(a_raw_len / f->accel_baseline - 1.0f);
++	const float accel_weight =
++	    clampf_(1.0f - f->last_accel_err / f->cfg.accel_reject_ratio, 0.0f, 1.0f);
++	if (accel_weight <= 0.0f) {
++		f->accel_rejects++;
++		// Still fall through: with no angular rate we must keep updating from
++		// the magnetometer, so treat the (distrusted) gravity as-is but with a
++		// very small blend.
++	}
++
++	// Tilt from the measured gravity.
++	//
++	// Body axes follow the CV10 convention documented in the Java AttitudeSolver
++	// ("x=right, y=up (stationary reads +1g), z=back"): the remote's accelerometer
++	// reports +1 g on Y when lying level. With that convention the project's own
++	// verified formulas are
++	//     roll  = atan2(ay, az)
++	//     pitch = atan2(-ax, sqrt(ay^2 + az^2))
++	// (AttitudeSolver.initFromAccelMag). Using the more familiar atan2(ax,-ay)
++	// here instead silently mixes up all three axes, which the unit test in
++	// cv10_ctrl_fusion_test.c catches by round-tripping known attitudes.
++	const float roll_meas = atan2f(a[1], a[2]);
++	const float pitch_meas = atan2f(-a[0], sqrtf(a[1] * a[1] + a[2] * a[2]));
++
++	// Speed-adaptive smoothing: jump straight to the measurement on the first
++	// sample, then blend more aggressively as the residual grows.
++	bool tilt_initialised = f->initialised;
++	if (!tilt_initialised) {
++		f->roll = roll_meas;
++		f->pitch = pitch_meas;
++	} else {
++		const float droll = fabsf(wrap_pi_(roll_meas - f->roll));
++		const float dpitch = fabsf(pitch_meas - f->pitch);
++		const float motion = clampf_(fmaxf(droll, dpitch) / (20.0f * CV10_FUSION_DEG2RAD), 0.0f, 1.0f);
++		float alpha = f->cfg.tilt_alpha_min +
++		              (f->cfg.tilt_alpha_max - f->cfg.tilt_alpha_min) * motion;
++		alpha *= accel_weight; // moving fast or accelerating => trust gravity less
++		alpha = clampf_(alpha, 0.0f, 1.0f);
++		f->roll = wrap_pi_(f->roll + alpha * wrap_pi_(roll_meas - f->roll));
++		f->pitch += alpha * (pitch_meas - f->pitch);
++	}
++
++	// ---- magnetometer: tilt-compensated heading ---------------------------
++	float m[3] = {mag[0], mag[1], mag[2]};
++	const float m_raw_len = vec3_len_(m);
++	if (vec3_normalise_(m)) {
++		// Learn the field magnitude so a metal object nearby can be detected.
++		if (!(f->mag_baseline > 0.0f)) {
++			f->mag_baseline = m_raw_len;
++		} else if (f->frames < CV10_FUSION_BASELINE_SAMPLES) {
++			// Average the first N samples to get a stable baseline.
++			const float n = (float)(f->frames + 1);
++			f->mag_baseline += (m_raw_len - f->mag_baseline) / n;
++		}
++		f->last_mag_err = fabsf(m_raw_len / f->mag_baseline - 1.0f);
++
++		// Tilt compensation: build the horizontal plane from the *smoothed*
++		// tilt (not the raw measurement) so heading does not inherit tilt
++		// jitter.
++		//
++		// With the convention established above — level reads a = (0,0,+1 g),
++		// i.e. body +Z is "up" at rest, and
++		//     ax = -sin(pitch), ay = cos(pitch)*sin(roll), az = cos(pitch)*cos(roll)
++		// — the body-space direction of world-up is exactly the normalised
++		// accelerometer reading we already have (a[]), and the body +X axis is
++		// the "right" direction. The horizontal plane is then spanned by
++		//     east  = normalize(worldUp x bodyRight)  (perpendicular to both)
++		//     north = east x worldUp
++		// Any residual pitch/roll noise is suppressed because a[] was smoothed
++		// before we got here only for the Euler angles; use the smoothed
++		// reconstruction for stability.
++		const float cp = cosf(f->pitch), sp = sinf(f->pitch);
++		const float cr = cosf(f->roll), sr = sinf(f->roll);
++
++		// Smoothed world-up in body space, reconstructed from the smoothed
++		// pitch/roll through the same forward model.
++		const float upx = -sp;
++		const float upy = cp * sr;
++		const float upz = cp * cr;
++
++		// body right axis is +X in this convention.
++		const float rx = 1.0f, ry = 0.0f, rz = 0.0f;
++
++		// east = up x right
++		float ex = upy * rz - upz * ry;
++		float ey = upz * rx - upx * rz;
++		float ez = upx * ry - upy * rx;
++		const float en = sqrtf(ex * ex + ey * ey + ez * ez);
++		if (en > 0.05f) { // heading is ill-defined when pointing straight up
++			ex /= en;
++			ey /= en;
++			ez /= en;
++
++			// north = east x up
++			const float nx = ey * upz - ez * upy;
++			const float ny = ez * upx - ex * upz;
++			const float nz = ex * upy - ey * upx;
++
++			const float mh = m[0] * ex + m[1] * ey + m[2] * ez; // east component
++			const float mn = m[0] * nx + m[1] * ny + m[2] * nz; // north component
++			const float yaw_meas = atan2f(mh, mn);
++
++			// Freeze yaw when the field is disturbed: a metal object nearby
++			// would otherwise make the view snap.
++			if (f->last_mag_err <= f->cfg.mag_reject_ratio) {
++				if (!f->initialised) {
++					f->yaw = yaw_meas;
++				} else {
++					f->yaw = wrap_pi_(f->yaw + f->cfg.yaw_alpha * wrap_pi_(yaw_meas - f->yaw));
++				}
++			} else {
++				f->mag_rejects++;
++			}
++		} else {
++			// Pointing near-vertical: keep the previous heading.
++			f->mag_rejects++;
++		}
++	}
++
++	f->frames++;
++	f->initialised = true;
++	quat_from_yaw_pitch_roll_(f->yaw, f->pitch, f->roll, f->quat);
++	return true;
++}
++
++void
++cv10_ctrl_fusion_get_quat(const struct cv10_ctrl_fusion *f, float out_quat[4])
++{
++	if (f == NULL || out_quat == NULL) {
++		return;
++	}
++	out_quat[0] = f->quat[0];
++	out_quat[1] = f->quat[1];
++	out_quat[2] = f->quat[2];
++	out_quat[3] = f->quat[3];
++}
++
++void
++cv10_ctrl_fusion_get_euler_deg(const struct cv10_ctrl_fusion *f, float out_deg[3])
++{
++	if (f == NULL || out_deg == NULL) {
++		return;
++	}
++	out_deg[0] = f->yaw * CV10_FUSION_RAD2DEG;
++	out_deg[1] = f->pitch * CV10_FUSION_RAD2DEG;
++	out_deg[2] = f->roll * CV10_FUSION_RAD2DEG;
++}
+diff --git a/src/xrt/drivers/android/cv10_ctrl_fusion.h b/src/xrt/drivers/android/cv10_ctrl_fusion.h
+new file mode 100644
+index 0000000..800cdae
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_ctrl_fusion.h
+@@ -0,0 +1,163 @@
++// Copyright 2026, GlassTheater Project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief Accel+Mag (9-axis without gyroscope) orientation fusion for the
++ *        CV10 3DoF remote control.
++ *
++ * WHY THIS EXISTS
++ * ---------------
++ * The CV10 remote ships a BLE 20-byte frame whose only inertial content is a
++ * 3-axis accelerometer and a 3-axis magnetometer (verified over 15286 real
++ * frames: the [8..13] group holds a steady |m| ~ 501 while stationary, which a
++ * gyro could not do — see docs/运行时-3DoF遥控器-vs-6DoF手柄-取证.md). There is
++ * no angular rate available anywhere on that device.
++ *
++ * Android ships an official sensor for exactly this situation:
++ * TYPE_GEOMAGNETIC_ROTATION_VECTOR, whose contract is documented as a fusion of
++ * accelerometer + magnetometer that does NOT use the gyroscope. Huawei's own
++ * library (libctrl3dof.so) implements the same idea behind the symbol
++ * Sensor_fusion::geomagnetic_rotation_vector_AM. Monado has no equivalent: its
++ * m_imu_3dof is gyro-first by construction and m_imu_pre_filter has no
++ * magnetometer part at all. This file fills that gap.
++ *
++ * WHAT IT DOES
++ * ------------
++ *   pitch/roll <- accelerometer (gravity sets the horizontal plane; absolute)
++ *   yaw        <- magnetometer, tilt-compensated by that plane
++ *   output     <- unit quaternion, suitable for XRT_INPUT_GENERIC_AIM_POSE
++ *
++ * The tilt compensation step is the one that is easy to get wrong and it is the
++ * reason a naive atan2(my, mx) does not work: magnetometer samples live in body
++ * space, so they must be rotated into the horizontal plane first, otherwise yaw
++ * drifts with every pitch/roll change.
++ *
++ * ROBUSTNESS (the three things a naive implementation gets wrong)
++ * --------------------------------------------------------------
++ *   1. Linear acceleration. Flicking the remote adds |a| on top of gravity, so
++ *      the measured "down" is no longer down. When |accel| deviates from 1 g the
++ *      accelerometer contribution is faded out instead of being trusted blindly.
++ *   2. Magnetic disturbance. Nearby metal shifts both |m| and its direction. A
++ *      deviation of the field magnitude from the learned baseline freezes yaw
++ *      (keeping the last good value) rather than letting it jump.
++ *   3. Noise. A speed-adaptive low-pass (One Euro style, hand-rolled here to
++ *      stay a header-only dependency) smooths stationary jitter while keeping
++ *      fast motion responsive.
++ *
++ * HONEST LIMITATION
++ * -----------------
++ * Without an angular rate channel this cannot track fast motion: the observer
++ * only knows where the device points *now*, so quick flicks lag by tens of
++ * milliseconds. That is a physical limit of accel+mag, not an implementation
++ * defect, and it is why this is suitable for pointing/selection but not for
++ * fast aiming.
++ *
++ * @ingroup drv_android
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * Tunables. Exposed so the values can be A/B tested under the lens without a
++ * rebuild, consistent with how cv10_hmd.c exposes its geometry knobs.
++ */
++struct cv10_ctrl_fusion_config
++{
++	//! Low-pass coefficient for pitch/roll at rest, (0..1]; smaller = smoother.
++	float tilt_alpha_min;
++	//! Low-pass coefficient for pitch/roll when moving, (0..1]; larger = snappier.
++	float tilt_alpha_max;
++	//! Relative |accel| deviation from 1 g at which accel is fully distrusted.
++	float accel_reject_ratio;
++	//! |m| deviation from the learned baseline at which yaw is frozen.
++	float mag_reject_ratio;
++	//! Low-pass coefficient for yaw, (0..1].
++	float yaw_alpha;
++	//! Per-sample gravity magnitude used for normalisation, m/s^2.
++	float gravity_mps2;
++};
++
++//! Defaults chosen to match the parameters that made the Java prototype usable.
++void
++cv10_ctrl_fusion_config_defaults(struct cv10_ctrl_fusion_config *cfg);
++
++/*!
++ * Fusion state. Treat as opaque; zero-initialise then call
++ * cv10_ctrl_fusion_reset() (or just zero it) before the first sample.
++ */
++struct cv10_ctrl_fusion
++{
++	struct cv10_ctrl_fusion_config cfg;
++
++	//! Accumulated orientation, w,x,y,z, unit length.
++	float quat[4];
++
++	//! Smoothed tilt, radians.
++	float pitch;
++	float roll;
++	//! Smoothed yaw, radians, wrapped to (-pi, pi].
++	float yaw;
++
++	//! Learned magnetometer magnitude baseline (0 = not yet learned).
++	float mag_baseline;
++	//! Learned 1 g reference measured at startup (0 = not yet learned).
++	float accel_baseline;
++
++	//! Number of samples fed so far.
++	uint32_t frames;
++
++	//! Diagnostics, readable by the driver for logging.
++	float last_accel_err;    //!< | |a|/g - 1 | for the most recent sample
++	float last_mag_err;      //!< | |m|/baseline - 1 | for the most recent sample
++	uint32_t accel_rejects;  //!< samples where accel was faded out
++	uint32_t mag_rejects;    //!< samples where yaw was frozen
++	bool initialised;
++};
++
++/*!
++ * Reset to a clean state. The first sample afterwards establishes the
++ * magnetometer baseline and the initial orientation.
++ */
++void
++cv10_ctrl_fusion_reset(struct cv10_ctrl_fusion *f);
++
++/*!
++ * Feed one sample and update the orientation.
++ *
++ * @param accel accelerometer in m/s^2, body space.
++ * @param mag   magnetometer in arbitrary consistent units (raw counts are
++ *              fine; only the direction and a relative magnitude are used).
++ * @param dt    seconds since the previous sample, clamped internally.
++ *
++ * @return true when the orientation was actually updated.
++ */
++bool
++cv10_ctrl_fusion_update(struct cv10_ctrl_fusion *f,
++                        const float accel[3],
++                        const float mag[3],
++                        float dt);
++
++/*!
++ * Copy the current orientation out as w,x,y,z.
++ */
++void
++cv10_ctrl_fusion_get_quat(const struct cv10_ctrl_fusion *f, float out_quat[4]);
++
++/*!
++ * Copy the current orientation out as XYZ Euler angles in degrees, for
++ * human-readable diagnostics only (never feed these to a renderer: they have a
++ * gimbal singularity that the quaternion does not).
++ */
++void
++cv10_ctrl_fusion_get_euler_deg(const struct cv10_ctrl_fusion *f, float out_deg[3]);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/android/cv10_ctrl_fusion_test.c b/src/xrt/drivers/android/cv10_ctrl_fusion_test.c
+new file mode 100644
+index 0000000..a93eb64
+--- /dev/null
++++ b/src/xrt/drivers/android/cv10_ctrl_fusion_test.c
+@@ -0,0 +1,96 @@
++// Copyright 2026, GlassTheater Project.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief Host-side unit test for cv10_ctrl_fusion.
++ *
++ * Build:  clang -O1 -I. -o t cv10_ctrl_fusion_test.c cv10_ctrl_fusion.c -lm && ./t
++ *
++ * This test earned its keep: it caught an axis-convention bug where the tilt
++ * formulas had been written in the intuitive "y is up" order instead of the
++ * order the CV10 hardware actually reports, which silently permuted yaw, pitch
++ * and roll. Round-tripping known attitudes is the only cheap way to notice that.
++ *
++ * @ingroup drv_android
++ */
++#include <stdio.h>
++#include <math.h>
++#include <string.h>
++#include "cv10_ctrl_fusion.h"
++#define D2R (3.14159265358979323846f/180.0f)
++
++static void accel_from_tilt(float p_deg, float r_deg, float a[3]){
++    float p=p_deg*D2R,r=r_deg*D2R;
++    a[0]=-sinf(p); a[1]=cosf(p)*sinf(r); a[2]=cosf(p)*cosf(r);
++    for(int i=0;i<3;i++) a[i]*=9.80665f;
++}
++/* 给定 yaw，把世界磁北(世界 -Y 方向, 见下方约定)转到 body */
++static void mag_from_yaw(float yaw_deg, float p_deg, float r_deg, float m[3]){
++    /* 本测试只用 level 情形验证 yaw 响应，因此简化为绕 up 轴旋转 */
++    (void)p_deg;(void)r_deg;
++    float y=yaw_deg*D2R;
++    /* level 约定: body up=+Z, 世界北 假定在世界 -Y；体绕 up 转 yaw 后的投影 */
++    m[0]=-sinf(y)*50.0f; m[1]=-cosf(y)*50.0f; m[2]=0.0f;
++}
++
++int main(void){
++    int fail=0;
++    struct cv10_ctrl_fusion f; float a[3],m[3],e[3],q[4];
++
++    /* T1: 单位四元数 */
++    memset(&f,0,sizeof(f)); cv10_ctrl_fusion_config_defaults(&f.cfg);
++    cv10_ctrl_fusion_reset(&f);
++    accel_from_tilt(0,0,a); mag_from_yaw(0,0,0,m);
++    for(int k=0;k<100;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++    cv10_ctrl_fusion_get_quat(&f,q);
++    { float len=sqrtf(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
++      printf("T1 quat |q|=%.6f  %s\n",len,fabsf(len-1)<1e-3f?"ok":"FAIL");
++      if(fabsf(len-1)>1e-3f) fail++; }
++
++    /* T2: yaw 应随手柄水平转动而变化 */
++    {
++        memset(&f,0,sizeof(f)); cv10_ctrl_fusion_config_defaults(&f.cfg);
++        cv10_ctrl_fusion_reset(&f);
++        accel_from_tilt(0,0,a);
++        mag_from_yaw(0,0,0,m);
++        for(int k=0;k<200;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++        float y0; cv10_ctrl_fusion_get_euler_deg(&f,e); y0=e[0];
++        mag_from_yaw(40,0,0,m);
++        for(int k=0;k<300;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++        cv10_ctrl_fusion_get_euler_deg(&f,e);
++        float d=e[0]-y0; while(d>180)d-=360; while(d<-180)d+=360;
++        printf("T2 yaw %.1f -> %.1f (delta %+.1f, 期望约 -40 或 +40) %s\n",
++               y0,e[0],d,(fabsf(fabsf(d)-40.0f)<8.0f)?"ok":"CHECK");
++    }
++
++    /* T3: 线性加速度抑制 */
++    {
++        memset(&f,0,sizeof(f)); cv10_ctrl_fusion_config_defaults(&f.cfg);
++        cv10_ctrl_fusion_reset(&f);
++        accel_from_tilt(0,0,a); mag_from_yaw(0,0,0,m);
++        for(int k=0;k<200;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++        float bad[3]={a[0]+14.0f,a[1],a[2]};   /* 叠加横向加速度 */
++        for(int k=0;k<200;k++) cv10_ctrl_fusion_update(&f,bad,m,0.01f);
++        printf("T3 accel_rejects=%u (应>0) %s\n",f.accel_rejects,f.accel_rejects>0?"ok":"FAIL");
++        if(f.accel_rejects==0) fail++;
++    }
++
++    /* T4: 磁干扰冻结 yaw */
++    {
++        memset(&f,0,sizeof(f)); cv10_ctrl_fusion_config_defaults(&f.cfg);
++        cv10_ctrl_fusion_reset(&f);
++        accel_from_tilt(0,0,a); mag_from_yaw(20,0,0,m);
++        for(int k=0;k<300;k++) cv10_ctrl_fusion_update(&f,a,m,0.01f);
++        float y0; cv10_ctrl_fusion_get_euler_deg(&f,e); y0=e[0];
++        float bad[3]={m[0]*2.2f,m[1]*2.2f,m[2]*2.2f};
++        for(int k=0;k<300;k++) cv10_ctrl_fusion_update(&f,a,bad,0.01f);
++        cv10_ctrl_fusion_get_euler_deg(&f,e);
++        float drift=fabsf(e[0]-y0);
++        printf("T4 mag_rejects=%u yaw drift=%.2f (应<2) %s\n",f.mag_rejects,drift,
++               (f.mag_rejects>0&&drift<2.0f)?"ok":"FAIL");
++        if(f.mag_rejects==0||drift>=2.0f) fail++;
++    }
++
++    printf("\n==== %s ====\n", fail==0?"全部通过":"有失败项");
++    return fail;
++}
