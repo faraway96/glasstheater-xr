@@ -1412,10 +1412,10 @@ index 0000000..a93eb64
 +}
 diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
 new file mode 100644
-index 0000000..100fda4
+index 0000000..4f6cb31
 --- /dev/null
 +++ b/src/xrt/drivers/android/cv10_hmd.c
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,766 @@
 +// Copyright 2026, GlassTheater project.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
@@ -1546,15 +1546,35 @@ index 0000000..100fda4
 +//! CV10 nominal inter-pupillary/lens distance (Huawei VR Glass ~63 mm).
 +#define CV10_DEF_INTER_LENS_METERS 0.063f
 +/*!
-+ * P2 phone-preview leftover, NOT a CV10 measurement -- deliberately left at 0.042
-+ * in this batch so that exactly one variable (the FOV) changes at a time.
++ * RT-P0: THIS VALUE IS CURRENTLY INERT. Traced, not assumed -- do not tune it
++ * expecting a change on the lens.
 + *
-+ * KNOWN INCONSISTENCY (docs/arch/XR-ADAPT-01 §9.3): cardboard requires
-+ * w_meters/screen_to_lens ~= 2*tan(half-FOV); with 0.0754/0.042 = 1.80 that
-+ * invariant is 2x off. Once the FOV is settled on-lens, move this to ~0.0345 so it
-+ * agrees with tray_to_lens=0.035 (which yields the geometry-implied 94.3 deg).
-+ * It only affects the cardboard mesh's sampling margin -- the native CV10
-+ * compute_distortion does not consume it.
++ * WHY IT IS INERT: u_distortion_cardboard_calculate() uses screen_to_lens only to
++ * fill out_dist->values[i]->screen.{size,offset} (u_distortion.c:82-94). Those are
++ * consumed by exactly one function, u_compute_distortion_cardboard()
++ * (u_distortion_mesh.c:235), which is what the STOCK android driver points
++ * compute_distortion at (android_sensors.c:346). This driver instead points
++ * compute_distortion at cv10_hmd_compute_distortion() (line ~572), which is the
++ * native port of libvrsdk's getUV + uMovMatrix and reads ONLY
++ * s10/cA/cB/P34/P4/B/BASE -- never d->cardboard.values (0 reads in this file).
++ * So d->cardboard is written and never read: dead weight.
++ *
++ * WHAT STILL MATTERS INSIDE THE CALL: u_distortion_cardboard_calculate() is NOT a
++ * no-op, it just matters for other fields. The parts it still drives are:
++ *   parts->views[i].viewport/display  (half-screen split -> swapchain sizing)
++ *   parts->views[i].rot = ident       (why panel orientation is re-applied after)
++ *   parts->distortion.fov[i] = args->fov  <-- THE LIVE ONE: this is the FOV every
++ *                                             OpenXR client renders to.
++ * That last line is why the FOV knob lives in this call's args and works.
++ *
++ * KNOWN INCONSISTENCY, deferred on purpose (docs/arch/XR-ADAPT-01 §9.3):
++ * cardboard's internal invariant is w_meters/screen_to_lens ~= 2*tan(half-FOV).
++ * With 0.0754/0.042 = 1.80 that is ~2x off, and 0.042 is a P2 phone-preview
++ * leftover with no CV10 measurement (tray_to_lens 0.035 is the better-founded
++ * figure, implying 2*atan(0.0377/0.035) = 94.3 deg).
++ * Fixing it is only worth doing if cardboard is ever re-enabled as the mesh path;
++ * today it would change nothing on screen. Kept at 0.042 this batch so that exactly
++ * one variable (the FOV) moves at a time.
 + */
 +#define CV10_DEF_SCREEN_TO_LENS_METERS 0.042f
 +#define CV10_DEF_TRAY_TO_LENS_METERS 0.035f
