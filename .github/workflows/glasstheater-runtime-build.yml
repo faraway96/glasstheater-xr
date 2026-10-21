@@ -132,7 +132,14 @@ jobs:
           grep -n "android_custom_surface_find_cv10_display" monado/src/xrt/compositor/main/comp_window_android.c
           grep -n "findCv10DisplayId" monado/src/xrt/auxiliary/android/src/main/java/org/freedesktop/monado/auxiliary/MonadoView.java
           grep -n "#define CV10_DEF_W_PIXELS 3200" monado/src/xrt/drivers/android/cv10_hmd.c
-          grep -n "#define CV10_DEF_ANGLE_DEG 23.75f" monado/src/xrt/drivers/android/cv10_hmd.c
+          # FOV 现在是运行时属性旋钮(默认半角 47.5 = 全角 95, 见 cv10_hmd.c 里
+          # CV10_DEF_ANGLE_DEG 的证据块), 不再是编译期常量, 所以断言"值"在这里
+          # 无法成立也不再需要 —— 改为断言「旋钮接线正确」+「旧值 23.75 已不存在」。
+          # 历史: 旧断言 grep "CV10_DEF_ANGLE_DEG 23.75f" 是在把错误值钉死,
+          # run#45 正是它拦下了 23.75→47.5 的修复(applied ✔ 但 exit 1)。
+          grep -n 'DEBUG_GET_ONCE_FLOAT_OPTION(cv10_fov_half_deg, "CV10_FOV_HALF_DEG", 47.5f)' monado/src/xrt/drivers/android/cv10_hmd.c
+          grep -n '#define CV10_DEF_ANGLE_DEG debug_get_float_option_cv10_fov_half_deg()' monado/src/xrt/drivers/android/cv10_hmd.c
+          ! grep -n "CV10_DEF_ANGLE_DEG 23.75f" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "#define CV10_DEF_INTER_LENS_METERS 0.063f" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "U_CARDBOARD_VERTICAL_ALIGNMENT_CENTER" monado/src/xrt/drivers/android/cv10_hmd.c
           grep -n "cv10_knobs_maybe_rebuild" monado/src/xrt/drivers/android/cv10_hmd.c
