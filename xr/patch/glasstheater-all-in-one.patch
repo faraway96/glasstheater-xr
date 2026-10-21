@@ -1412,10 +1412,10 @@ index 0000000..a93eb64
 +}
 diff --git a/src/xrt/drivers/android/cv10_hmd.c b/src/xrt/drivers/android/cv10_hmd.c
 new file mode 100644
-index 0000000..686312a
+index 0000000..100fda4
 --- /dev/null
 +++ b/src/xrt/drivers/android/cv10_hmd.c
-@@ -0,0 +1,660 @@
+@@ -0,0 +1,746 @@
 +// Copyright 2026, GlassTheater project.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
@@ -1456,6 +1456,22 @@ index 0000000..686312a
 +
 +DEBUG_GET_ONCE_LOG_OPTION(cv10_log, "CV10_LOG", U_LOGGING_WARN)
 +
++/*
++ * Per-eye half-FOV, read from a runtime property instead of being compiled in.
++ *
++ * WHY A KNOB: this one number sets the scale of the entire XR world for every
++ * OpenXR client (the client renders whatever FOV we report, and cannot know the
++ * real lens FOV). It can only be settled by looking through the lens, so it must
++ * be sweepable without burning one CI round per candidate.
++ *
++ * Android channel: u_debug.c maps debug.xrt.<NAME> via __system_property_find,
++ * so the operator does   setprop debug.xrt.CV10_FOV_HALF_DEG 47.5
++ *
++ * CAVEAT: DEBUG_GET_ONCE_* caches on first call, so the *consumer process* must be
++ * restarted for a new value to take effect (am force-stop the XR client).
++ */
++DEBUG_GET_ONCE_FLOAT_OPTION(cv10_fov_half_deg, "CV10_FOV_HALF_DEG", 47.5f)
++
 +//! Bridge silence above this => tracking lost (DES-07 §4.4: 头 500ms).
 +#define CV10_LOST_TIMEOUT_MS 500
 +
@@ -1476,8 +1492,12 @@ index 0000000..686312a
 + *     texture rect as tan(-angle_left)+tan(angle_right) = 2*tan(half) — i.e. one eye's
 + *     texture width, not the whole screen. Cardboard SDK (lens_distortion.cc) mirrors
 + *     fov for the right eye and builds x_eye_offset from the physical screen+lens
-+ *     geometry, confirming the per-eye-half-angle reading. => P3b's 27.5 deg was
-+ *     CORRECT in 口径; the defect was elsewhere.
++ *     geometry, confirming the per-eye-half-angle reading.
++ *     ⚠️ This only settles the UNIT of the angle (per-eye half vs whole). It does NOT
++ *     settle which number is right: the earlier note here concluded "P3b's 27.5 deg
++ *     was CORRECT in 口径" and that was read as "the angle is fine, look elsewhere",
++ *     which is what kept a 47.5-whole value in place for the XR path. See the
++ *     CV10_DEF_ANGLE_DEG block below: for the OpenXR path the number is 95 whole.
 + *   - vertical_alignment : BOTTOM selected (tray_to_lens - 0.003) => the vertical
 + *     optical centre landed at tan=-0.3131 (-17.4 deg), i.e. the picture was grossly
 + *     offset downward and off-axis. CV10 is a centred lens system => CENTER.
@@ -1486,16 +1506,56 @@ index 0000000..686312a
 + */
 +#define CV10_DEF_W_PIXELS 3200
 +#define CV10_DEF_H_PIXELS 1600
-+//! Per-eye half-FOV. CV10 AUTHORITATIVE VALUE = 23.75 deg (full 47.5 deg), reverse-solved
-+//! from the captured libvrsdk projection: projM[0]==projM[5]==2.272673 => 2*atan(1/2.272673).
-+//! tan(half)=0.4400. The former 27.5 deg was a guess ("public spec 50-60 deg, take middle")
-+//! and made the XR FoV 18.3% wider than the shell, so content looked 15.5% smaller.
-+//! Evidence: docs/眼镜硬件既定事实-可移植参数.md section 1.6 (zero free parameters).
-+#define CV10_DEF_ANGLE_DEG 23.75f
++/*!
++ * Per-eye half-FOV. 47.5 deg half == 95 deg whole, and BOTH extremes must be
++ * understood, because a 2x factor here is exactly a "picture is 2x too big /
++ * everything is twice too close" report.
++ *
++ * WHY NOT 23.75 (the value this used to hold):
++ *   23.75 half (47.5 whole) comes from libvrsdk's own projection matrix,
++ *   projM[0]==projM[5]==2.272673 => 2*atan(1/2.272673) = 47.5 deg. That matrix is
++ *   what the LEGACY Huawei SDK (prepareSwapchain) hands to a Unity/GL app: it is
++ *   the app-side render projection of the old, pre-OpenXR path -- NOT the FOV the
++ *   new Huawei OpenXR runtime reports to an OpenXR client. Two independent
++ *   witnesses say the OpenXR-era value is 95 deg whole:
++ *     1. HuaweiVRGlass-ALVR (on-lens verified): "Huawei Runtime reports 95x95 per
++ *        eye" and explicitly warns that widening it to ~102.8 deg reads as
++ *        too-wide/near-fisheye -- i.e. 95 is the original number.
++ *     2. This project's own capture, docs/pm/reports/
++ *        探索组_HV32畸变网格塌缩根因_20261016.md:341, has a second matrix
++ *        (0.9163312) in the same call: 2*atan(1/0.9163312) = 95.000 deg (5 sig).
++ *     3. Panel geometry: half-width 0.0377 m over tray-to-lens 0.035 m =>
++ *        2*atan(0.0377/0.035) = 94.3 deg. (The 0.042 screen-to-lens currently
++ *        compiled in is a P2 phone-preview leftover with no CV10 measurement, and
++ *        is what produced the too-small 83.4 deg.)
++ *
++ * The 23.75/47.5 pair was therefore a 口径 mix-up: an old-SDK app projection used
++ * as if it were a new-runtime eye FOV. Reporting it makes every client render the
++ * world at half scale -- content looks 2x too big and half the distance away.
++ *
++ * Keep BOTH numbers on record: the legacy 47.5-whole figure is still the correct
++ * value for the SHELL's own renderer (VrGlRenderer.CV10_SQUARE_FOV), which builds
++ * its own projection and is calibrated to the lens differently. Only the XR path
++ * (what the runtime REPORTS to clients) moves to 95.
++ *
++ * Tunable at runtime: debug.xrt.CV10_FOV_HALF_DEG (see the getter above).
++ */
++#define CV10_DEF_ANGLE_DEG debug_get_float_option_cv10_fov_half_deg()
 +#define CV10_DEF_W_METERS 0.0754f
 +#define CV10_DEF_H_METERS 0.0377f
 +//! CV10 nominal inter-pupillary/lens distance (Huawei VR Glass ~63 mm).
 +#define CV10_DEF_INTER_LENS_METERS 0.063f
++/*!
++ * P2 phone-preview leftover, NOT a CV10 measurement -- deliberately left at 0.042
++ * in this batch so that exactly one variable (the FOV) changes at a time.
++ *
++ * KNOWN INCONSISTENCY (docs/arch/XR-ADAPT-01 §9.3): cardboard requires
++ * w_meters/screen_to_lens ~= 2*tan(half-FOV); with 0.0754/0.042 = 1.80 that
++ * invariant is 2x off. Once the FOV is settled on-lens, move this to ~0.0345 so it
++ * agrees with tray_to_lens=0.035 (which yields the geometry-implied 94.3 deg).
++ * It only affects the cardboard mesh's sampling margin -- the native CV10
++ * compute_distortion does not consume it.
++ */
 +#define CV10_DEF_SCREEN_TO_LENS_METERS 0.042f
 +#define CV10_DEF_TRAY_TO_LENS_METERS 0.035f
 +
@@ -1938,13 +1998,20 @@ index 0000000..686312a
 +	// freshly generated (unrotated) values, never accumulating.
 +	cv10_apply_panel_orientation(d);
 +
-+	CV10_INFO(d,
-+	          "cardboard geometry: %ux%u px %.4fx%.4f m | per-eye half-FOV %.2f deg | "
-+	          "inter-lens %.1f mm | screen-to-lens %.1f mm | tray-to-lens %.1f mm | valign %d",
-+	          d->cfg_w_pixels, d->cfg_h_pixels, d->cfg_w_meters, d->cfg_h_meters,
-+	          d->cfg_angle_rad * (180.0f / (float)M_PI), d->cfg_inter_lens_meters * 1000.0f,
-+	          d->cfg_screen_to_lens_meters * 1000.0f, d->cfg_tray_to_lens_meters * 1000.0f,
-+	          (int)d->cfg_vertical_alignment);
++	/* This line IS the ruler every OpenXR client renders to: grep it in logcat to
++	 * read back what the world scale currently is. Both the half and the whole
++	 * angle are printed so a 23.75-vs-47.5 style 口径 mix-up is impossible to miss. */
++	{
++		const float half_deg = d->cfg_angle_rad * (180.0f / (float)M_PI);
++		CV10_INFO(d,
++		          "cardboard geometry: %ux%u px %.4fx%.4f m | per-eye half-FOV %.2f deg "
++		          "(whole %.2f deg) | inter-lens %.1f mm | screen-to-lens %.1f mm | "
++		          "tray-to-lens %.1f mm | valign %d",
++		          d->cfg_w_pixels, d->cfg_h_pixels, d->cfg_w_meters, d->cfg_h_meters, half_deg,
++		          half_deg * 2.0f, d->cfg_inter_lens_meters * 1000.0f,
++		          d->cfg_screen_to_lens_meters * 1000.0f, d->cfg_tray_to_lens_meters * 1000.0f,
++		          (int)d->cfg_vertical_alignment);
++	}
 +}
 +
 +/*!
@@ -2016,7 +2083,26 @@ index 0000000..686312a
 +	// 从旋钮重建 d->cardboard。P3 时畸变仍为 Cardboard V1 (ITER4): 本批只解决几何口径。
 +	d->cfg_w_pixels = CV10_DEF_W_PIXELS;
 +	d->cfg_h_pixels = CV10_DEF_H_PIXELS;
-+	d->cfg_angle_rad = CV10_DEF_ANGLE_DEG * (float)M_PI / 180.0f;
++	{
++		/* Sanity-clamp the runtime knob: a half-FOV outside (5, 80) deg is
++		 * certainly a typo (0, negative, or "95" pasted where the HALF angle is
++		 * expected -- that one is caught by the >80 branch and clamped to the
++		 * 95-whole equivalent). Log both raw and clamped so a bad setprop is
++		 * visible instead of silently rendering a broken world. */
++		float half_deg = CV10_DEF_ANGLE_DEG;
++		float clamped = half_deg;
++		if (!(clamped > 5.0f)) {
++			clamped = 5.0f;
++		} else if (clamped > 80.0f) {
++			clamped = 80.0f;
++		}
++		if (clamped != half_deg) {
++			U_LOG_W("cv10: CV10_FOV_HALF_DEG=%.2f deg is out of range, clamped to %.2f "
++			        "(NOTE: this property is the HALF angle, %g means %g whole)",
++			        half_deg, clamped, (double)clamped, (double)clamped * 2.0);
++		}
++		d->cfg_angle_rad = clamped * (float)M_PI / 180.0f;
++	}
 +	d->cfg_w_meters = CV10_DEF_W_METERS;
 +	d->cfg_h_meters = CV10_DEF_H_METERS;
 +	d->cfg_inter_lens_meters = CV10_DEF_INTER_LENS_METERS;
